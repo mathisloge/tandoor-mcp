@@ -41,10 +41,11 @@ async def test_plan_then_save_via_tools(mcp, fake):
         {"name": "Schichten", "ingredients": [{"food": "Zwiebel", "amount": 1}, {"food": "frische Zwiebel", "amount": 1}]},
     ]}
     plan = (await mcp.call_tool("plan_recipe", {"draft": draft})).structured_content
-    assert plan["unsure"][0]["key"] == "food:frische zwiebel"
+    [unsure] = plan["unsure"]
+    assert unsure["input"] == "frische Zwiebel"
     zwiebel = fake.food("Zwiebel").id
     saved = (await mcp.call_tool("save_recipe", {"plan_id": plan["plan_id"],
-                                                 "decisions": {"food:frische zwiebel": {"use": zwiebel}}})).structured_content
+                                                 "decisions": {unsure["key"]: {"use": zwiebel}}})).structured_content
     assert saved["url"] == f"https://cook.example.com/recipe/{saved['recipe_id']}"
     assert fake.payloads[-1]["steps"][0]["name"] == "Bolognese (2×)"
 

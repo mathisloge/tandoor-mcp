@@ -100,7 +100,7 @@ async def test_base_recipe_with_an_unusable_amount_is_an_error_item(client):
 
 
 async def test_base_recipe_ingredients_are_not_matched(client):
-    client.remove_food("Hackfleisch")  # would be "new" if the planner matched copied ingredients
+    client.remove("food", "Hackfleisch")  # would be "new" if the planner matched copied ingredients
     plan = await build_plan(_draft([{"base_recipe": {"id": 12}}]), client)
     assert [i.kind for i in plan.items] == ["base_recipe"]
 
@@ -259,7 +259,7 @@ async def test_unknown_recipe_id_raises_not_found(client):
 async def test_restore_plan_from_literal_draft_recreates_deleted_food(client):
     recipe = _lasagne(client)
     draft = parse_recipe(recipe).literal_draft()
-    client.remove_food("Hackfleisch")
+    client.remove("food", "Hackfleisch")
     plan = await build_plan(Draft(**draft), client, recipe_id=40, kind="restore")
     assert plan.kind == "restore"
     assert {i.key: i.status for i in plan.items}["food:hackfleisch"] == "new"

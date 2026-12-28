@@ -48,6 +48,10 @@ def _new(*ingredients, **kw) -> Draft:
     return Draft(name="Neu", steps=[{"ingredients": list(ingredients)}], **kw)
 
 
+def _key(plan, text: str) -> str:
+    return next(i.key for i in plan.items if i.input == text)
+
+
 def _ids(recipe: dict, kind: str) -> list[int]:
     return [i[kind]["id"] for s in recipe["steps"] for i in s["ingredients"]]
 
@@ -100,7 +104,7 @@ async def test_swapping_near_duplicates_is_a_change(client, store):
 async def test_rename_to_an_existing_food_uses_it(client, name):
     zwiebel = client.add("food", "Zwiebel", "Zwiebeln")
     plan = await build_plan(_new({"food": "frische Zwiebel"}), client)
-    result = await save_plan(plan, {"food:frische zwiebel": Rename(rename=name)}, client, URL)
+    result = await save_plan(plan, {_key(plan, "frische Zwiebel"): Rename(rename=name)}, client, URL)
     assert result.created_foods == [] and _ids(client.recipes[result.recipe_id], "food") == [zwiebel.id]
     assert client.created == [("recipe", "Neu")]
 
@@ -127,10 +131,50 @@ async def test_an_exact_and_an_inexact_spelling_are_two_items(client):
 async def test_two_items_renamed_to_one_new_name_create_it_once(client):
     client.add("food", "Zwiebel")
     plan = await build_plan(_new({"food": "rote Zwiebel"}, {"food": "alte Zwiebel"}), client)
-    result = await save_plan(plan, {"food:rote zwiebel": Rename(rename="Schalotte"),
-                                    "food:alte zwiebel": Rename(rename="schalotte")}, client, URL)
+    result = await save_plan(plan, {_key(plan, "rote Zwiebel"): Rename(rename="Schalotte"),
+                                    _key(plan, "alte Zwiebel"): Rename(rename="schalotte")}, client, URL)
     assert result.created_foods == ["Schalotte"] and client.created[:-1] == [("food", "Schalotte")]
     assert len(set(_ids(client.recipes[result.recipe_id], "food"))) == 1
+
+
+async def test_a_renamed_food_does_not_get_the_old_names_plural(client):
+    client.add("food", "Zwiebel")
+    plan = await build_plan(_new({"food": "rote Zwiebel", "plural": "rote Zwiebeln"}), client)
+    await save_plan(plan, {_key(plan, "rote Zwiebel"): Rename(rename="Schalotte")}, client, URL)
+    assert client.food("Schalotte").plural_name is None
+
+
+@pytest.mark.parametrize("ingredients", [
+    [{"food": "Yuzu", "plural": "Yuzus"}, {"food": "Yuzus"}],
+    [{"food": "Yuzus"}, {"food": "Yuzu", "plural": "Yuzus"}],
+    [{"food": "yuzus"}, {"food": "Yuzu", "plural": "Yuzus"}, {"food": "YUZU"}],
+])
+async def test_a_new_food_and_its_plural_are_one_item(client, ingredients):
+    plan = await build_plan(_new(*ingredients), client)
+    assert [i["input"] for i in plan.summary()["new"]] == ["Yuzu"]
+    result = await save_plan(plan, {}, client, URL)
+    assert result.created_foods == ["Yuzu"] and client.food("Yuzu").plural_name == "Yuzus"
+    assert set(_ids(client.recipes[result.recipe_id], "food")) == {client.food("Yuzu").id}
+
+
+async def test_an_unsure_food_and_its_plural_are_asked_about_once(client):
+    client.add("food", "Zwiebel")
+    plan = await build_plan(_new({"food": "rote Zwiebel", "plural": "rote Zwiebeln"}, {"food": "rote Zwiebeln"}), client)
+    s = plan.summary()
+    assert [i["input"] for i in s["unsure"]] == ["rote Zwiebel"] and s["new"] == []
+
+
+async def test_rename_to_the_plural_of_another_new_food_uses_that_one(client):
+    client.add("food", "Zwiebel")
+    plan = await build_plan(_new({"food": "rote Zwiebel"}, {"food": "Yuzu", "plural": "Yuzus"}), client)
+    result = await save_plan(plan, {_key(plan, "rote Zwiebel"): Rename(rename="Yuzus")}, client, URL)
+    assert result.created_foods == ["Yuzu"] and [c for c in client.created if c[0] == "food"] == [("food", "Yuzu")]
+
+
+async def test_a_food_and_a_unit_may_be_new_under_the_same_name(client):
+    plan = await build_plan(_new({"food": "Dose", "unit": "Dose"}), client)
+    result = await save_plan(plan, {plan.summary()["unsure"][0]["key"]: Create(create=True)}, client, URL)
+    assert result.created_foods == result.created_units == ["Dose"]
 
 
 async def test_food_created_by_someone_else_since_the_plan_is_not_listed_as_created(client):
@@ -154,11 +198,35 @@ async def test_symbols_only_match_literally(client):
 async def test_keyword_near_duplicates_without_an_exact_name_take_the_first_and_warn(client):
     first, _ = client.add("keyword", "Comfort Food"), client.add("keyword", "Comfort-Food")
     plan = await build_plan(_new({"food": "Ei"}, keywords=["comfort food"]), client)
-    assert plan.new_keywords == [] and len(plan.warnings) == 1
+    assert plan.keywords.new == [] and len(plan.warnings) == 1
     assert "„Comfort Food“" in plan.warnings[0] and "„Comfort-Food“" in plan.warnings[0]
     result = await save_plan(plan, {}, client, URL)
     assert [k["id"] for k in client.recipes[result.recipe_id]["keywords"]] == [first.id]
     assert result.warnings == plan.warnings
+
+
+async def test_a_keyword_renamed_since_the_plan_stays_the_same_one(client):
+    client.add("keyword", "Pasta")
+    plan = await build_plan(_new({"food": "Ei"}, keywords=["Pasta"]), client)
+    client.rename("keyword", "Pasta", "Nudeln")
+    await save_plan(plan, {}, client, URL)
+    assert [k["name"] for k in client.payloads[-1]["keywords"]] == ["Nudeln"]
+
+
+async def test_a_keyword_deleted_since_the_plan_is_refused(client):
+    client.add("keyword", "Pasta")
+    plan = await build_plan(_new({"food": "Ei"}, keywords=["Pasta"]), client)
+    client.remove("keyword", "Pasta")
+    with pytest.raises(SaveError, match="Pasta.*neu planen"):
+        await save_plan(plan, {}, client, URL)
+    assert client.created == []
+
+
+async def test_a_new_keyword_created_by_someone_else_since_the_plan_is_used(client):
+    plan = await build_plan(_new({"food": "Ei"}, keywords=["pasta"]), client)
+    pasta = client.add("keyword", "Pasta")
+    result = await save_plan(plan, {}, client, URL)
+    assert [k["id"] for k in client.recipes[result.recipe_id]["keywords"]] == [pasta.id]
 
 
 async def test_two_spellings_of_one_keyword_are_one(client):
@@ -196,7 +264,7 @@ async def test_copied_food_that_is_gone_is_refused_before_writing(client):
     client.add_recipe(BOLOGNESE)
     plan = await build_plan(Draft(name="Neu", steps=[{"base_recipe": {"id": 12}},
                                                      {"ingredients": [{"food": "Yuzukosho"}]}]), client)
-    client.remove_food("Hackfleisch")
+    client.remove("food", "Hackfleisch")
     with pytest.raises(SaveError, match="Hackfleisch.*neu planen"):
         await save_plan(plan, {}, client, URL)
     assert client.created == []

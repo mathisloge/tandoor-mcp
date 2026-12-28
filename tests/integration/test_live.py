@@ -314,7 +314,7 @@ async def test_near_duplicates_survive_plan_and_save(client, tmp_path, kind):
         {"name": "Eins", "ingredients": [{"food": n if kind == "food" else f"Testmehl {s}",
                                           "unit": n if kind == "unit" else None, "amount": 1} for n in names]}]}
     plan = await build_plan(Draft(**draft), client)
-    assert plan.summary()["unsure"] == [] and plan.new_keywords == []
+    assert plan.summary()["unsure"] == [] and plan.keywords.new == []
     recipe_id = (await _save_plan(client, plan)).recipe_id
     assert _used(await client.recipe(recipe_id), kind) == [a["id"], b["id"]]
 

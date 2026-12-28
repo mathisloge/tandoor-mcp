@@ -28,18 +28,17 @@ async def test_sends_bearer_token_and_follows_pages():
     assert seen[0].url.params["page_size"] == "200"
 
 
-async def test_aliases_resolve_target_names_to_ids():
+async def test_aliases_name_their_targets():
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/food/":
-            return httpx.Response(200, json={"next": None, "results": [{"id": 7, "name": "Hackfleisch"}]})
+        assert request.url.path == "/api/automation/"
         assert request.url.params["type"] == "FOOD_ALIAS"
         return httpx.Response(200, json={"next": None, "results": [
             {"param_1": "Hack", "param_2": "Hackfleisch", "disabled": False},
-            {"param_1": "Gehacktes", "param_2": "gibt es nicht", "disabled": False},
+            {"param_1": "Gehacktes", "param_2": "", "disabled": False},
             {"param_1": "Faschiertes", "param_2": "Hackfleisch", "disabled": True},
         ]})
 
-    assert await _client(handler).aliases("FOOD_ALIAS") == {"hack": 7}
+    assert await _client(handler).aliases("FOOD_ALIAS") == {"hack": "Hackfleisch"}
 
 
 async def test_error_status_raises_tandoor_error():

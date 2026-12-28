@@ -73,17 +73,10 @@ class TandoorClient:
     async def units(self) -> list[Named]:
         return [_named(r) for r in await self._all("/api/unit/")]
 
-    async def aliases(self, kind: Literal["FOOD_ALIAS", "UNIT_ALIAS"]) -> dict[str, int]:
-        """normalized alias -> id. Tandoor stores alias (param_1) and target *name* (param_2)."""
-        targets = await (self.foods() if kind == "FOOD_ALIAS" else self.units())
-        by_name = {normalize(t.name): t.id for t in targets}
-        aliases: dict[str, int] = {}
-        for a in await self._all("/api/automation/", {"type": kind}):
-            if a.get("disabled") or not a.get("param_1") or not a.get("param_2"):
-                continue
-            if (target := by_name.get(normalize(a["param_2"]))) is not None:
-                aliases[normalize(a["param_1"])] = target
-        return aliases
+    async def aliases(self, kind: Literal["FOOD_ALIAS", "UNIT_ALIAS"]) -> dict[str, str]:
+        """normalized alias -> name of its target, which need not exist."""
+        return {normalize(a["param_1"]): a["param_2"] for a in await self._all("/api/automation/", {"type": kind})
+                if not a.get("disabled") and a.get("param_1") and a.get("param_2")}
 
     async def keyword_id(self, name: str) -> int | None:
         """By its exact name, or else the first near-duplicate: the same choice match_keywords makes when saving."""

@@ -12,7 +12,7 @@ from typing import Callable, Literal
 
 from tandoor_mcp.diff import diff_recipe, is_empty
 from tandoor_mcp.draft import BASE_KEYWORD, BaseRecipeStepIn, Draft
-from tandoor_mcp.matching import DraftMatches, Named, PlanItem, Stored, match_keywords
+from tandoor_mcp.matching import DraftMatches, KeywordMatches, Named, PlanItem, Stored, match_keywords
 from tandoor_mcp.normalize import normalize
 from tandoor_mcp.recipe import (NotCopyable, NotEditable, Recipe, Step, copy_step, draft_recipe, keyword_names,
                                  parse_recipe)
@@ -29,6 +29,7 @@ class Plan:
     id: str
     draft: Draft
     matches: DraftMatches  # the draft's foods and units
+    keywords: KeywordMatches
     created_at: float
     items: list[PlanItem]
     base_recipes: dict[int, Recipe]  # step index -> base recipe as fetched at plan time
@@ -37,12 +38,11 @@ class Plan:
     target: Recipe | None = None  # the recipe to update, as it was in Tandoor at plan time
     changes: dict | None = None
     warnings: list[str] = field(default_factory=list)
-    new_keywords: list[dict] = field(default_factory=list)  # {"name", "similar": [existing names]}
 
     def summary(self) -> dict:
         groups = {"sure": "sure", "unsure": "unsure", "new": "new", "error": "errors"}
         out: dict = {"plan_id": self.id, "kind": self.kind, "sure": [], "unsure": [], "new": [], "errors": [],
-                     "warnings": list(self.warnings), "new_keywords": list(self.new_keywords)}
+                     "warnings": list(self.warnings), "new_keywords": list(self.keywords.new)}
         for item in self.items:
             out[groups[item.status]].append(item.to_dict())
         if self.changes is not None:
@@ -73,7 +73,7 @@ async def copying_recipes(base_id: int, client: TandoorClient) -> list[Recipe]:
     return [r for r in recipes if r.id != base_id and r.has_copy_of(base_id)]
 
 
-async def _check_target(plan: Plan, keywords: list[Named], copies: dict[int, Step], client: TandoorClient) -> None:
+async def _check_target(plan: Plan, copies: dict[int, Step], client: TandoorClient) -> None:
     """Update/restore only: what the recipe as it is now forbids or puts at risk, and the diff against it."""
     target, draft = plan.target, plan.draft
     problems = []
@@ -95,7 +95,8 @@ async def _check_target(plan: Plan, keywords: list[Named], copies: dict[int, Ste
     # With a base reference in error there is nothing sensible to diff.
     if all(i in copies for i, s in enumerate(draft.steps) if isinstance(s, BaseRecipeStepIn)):
         try:
-            plan.changes = diff_recipe(target, draft_recipe(draft, draft.name, keywords, copies, plan.matches.planned))
+            plan.changes = diff_recipe(target, draft_recipe(draft, draft.name, plan.keywords.keywords, copies,
+                                                             plan.matches.planned))
             if is_empty(plan.changes):
                 plan.warnings.append(NO_CHANGES)
         except NotEditable as e:
@@ -148,11 +149,11 @@ async def build_plan(draft: Draft, client: TandoorClient, recipe_id: int | None 
             items.append(PlanItem(key, "base_recipe", text, "sure", Named(base.id, base.name)))
             base_recipes[index] = base
 
-    plan = Plan(secrets.token_urlsafe(8), draft, matches, time.time(), items + matches.items, base_recipes,
+    plan = Plan(secrets.token_urlsafe(8), draft, matches, keywords, time.time(), items + matches.items, base_recipes,
                 kind=kind or ("create" if recipe_id is None else "update"), recipe_id=recipe_id, target=target,
-                warnings=list(keywords.warnings), new_keywords=keywords.new)
+                warnings=list(keywords.warnings))
     if target is not None:
-        await _check_target(plan, keywords.keywords, copies, client)
+        await _check_target(plan, copies, client)
     return plan
 
 

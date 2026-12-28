@@ -27,8 +27,8 @@ class FakeClient:
             "unit": list(_load("units.json") if units is None else units),
             "keyword": [],
         }
-        self.food_aliases: dict[str, int] = {}
-        self.unit_aliases: dict[str, int] = {}
+        self.food_aliases: dict[str, str] = {}  # normalized alias -> name of the target
+        self.unit_aliases: dict[str, str] = {}
         self.recipes: dict[int, dict] = {}
         self.created: list[tuple[str, str]] = []  # ("food"|"unit"|"recipe", name), in call order
         # Foods/units Tandoor would create on its own because a recipe payload named one that does not exist.
@@ -67,8 +67,8 @@ class FakeClient:
     def rename(self, kind: str, old: str, new: str) -> None:
         self._objects[kind] = [replace(o, name=new) if o.name == old else o for o in self._objects[kind]]
 
-    def remove_food(self, name: str) -> None:
-        self._objects["food"] = [f for f in self._objects["food"] if f.name != name]
+    def remove(self, kind: str, name: str) -> None:
+        self._objects[kind] = [o for o in self._objects[kind] if o.name != name]
 
     def food(self, name: str) -> Named:
         return next(f for f in self._objects["food"] if f.name == name)
@@ -80,7 +80,7 @@ class FakeClient:
     async def units(self) -> list[Named]:
         return list(self._objects["unit"])
 
-    async def aliases(self, kind: str) -> dict[str, int]:
+    async def aliases(self, kind: str) -> dict[str, str]:
         return dict(self.food_aliases if kind == "FOOD_ALIAS" else self.unit_aliases)
 
     async def keyword_usage(self) -> list[dict]:
