@@ -155,6 +155,11 @@ class Step:
         return lines if self.link is None else lines[1:]
 
     @property
+    def own_name(self) -> str:
+        """The name without the factor that copy_step appends for a copy."""
+        return self.name.removesuffix(_factor_suffix(self.link.factor)) if self.link else self.name
+
+    @property
     def link(self) -> Link | None:
         """Set if the step is a copy of a base recipe."""
         m = _LINK.fullmatch(self.instruction.split("\n", 1)[0].strip())
@@ -223,6 +228,17 @@ class Recipe:
         """The draft (for Draft(**d)) that keeps every step exactly as it is, copies included: what a restore
         needs. Raises NotEditable."""
         return self._draft({})[0]
+
+    def with_current_names(self, foods: list[Named], units: list[Named], keywords: list[Named]) -> "Recipe":
+        """A snapshot with every food, unit and keyword under the name it has now. What was deleted keeps its name."""
+        by_id = [{o.id: o for o in objects} for objects in (foods, units, keywords)]
+
+        def now(kind: int, ref: Named | None) -> Named | None:
+            return ref and by_id[kind].get(ref.id, ref)
+
+        steps = tuple(replace(s, ingredients=tuple(replace(i, food=now(0, i.food), unit=now(1, i.unit))
+                                                   for i in s.ingredients)) for s in self.steps)
+        return replace(self, keywords=tuple(now(2, k) for k in self.keywords), steps=steps)
 
     def restored(self, named: "Recipe") -> "Recipe":
         """This snapshot as a recipe to save: all of it, also what drafts do not carry, but none of its ids, since
@@ -409,9 +425,8 @@ def _reference(step: Step, link: Link) -> dict:
     """Undo copy_step's naming: drop the " (f×)" suffix, and the name entirely if it is the base recipe's own name
     at copy time (the link line's) — then a renamed base recipe gives the refreshed step its new name."""
     out: dict = {"base_recipe": {"id": link.recipe_id}, "factor": format_factor(link.factor)}
-    name = step.name.removesuffix(_factor_suffix(link.factor))
-    if name and name != link.name:
-        out["name"] = name
+    if step.own_name and step.own_name != link.name:
+        out["name"] = step.own_name
     return out
 
 

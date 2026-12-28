@@ -124,8 +124,23 @@ def _lost_texts(snapshot: Recipe, new: Recipe) -> int:
                for was, ing in zip(before.ingredients, step.ingredients))
 
 
+@dataclass
+class _Listings:
+    stored: Stored
+    keywords: list[Named]
+
+
+async def _listings(client: TandoorClient) -> _Listings:
+    foods, units, food_aliases, unit_aliases, keywords = await asyncio.gather(
+        client.foods(), client.units(), client.aliases("FOOD_ALIAS"), client.aliases("UNIT_ALIAS"), client.keywords())
+    return _Listings(Stored(foods, units, food_aliases, unit_aliases), keywords)
+
+
 async def build_restore(snapshot: Recipe, client: TandoorClient, recipe_id: int) -> Plan:
-    """Bring a recipe back to a snapshot. NotEditable if the snapshot has no draft form."""
+    """Bring a recipe back to a snapshot. NotEditable if the snapshot has no draft form, TandoorNotFound if the recipe
+    is gone."""
+    listings = await _listings(client)
+    snapshot = snapshot.with_current_names(listings.stored.foods, listings.stored.units, listings.keywords)
     draft = Draft(**snapshot.literal_draft())
     steps, warnings = [], []
     for step in snapshot.steps:
@@ -138,27 +153,28 @@ async def build_restore(snapshot: Recipe, client: TandoorClient, recipe_id: int)
                                 f"Tandoor gelöscht und lässt sich nicht zurückholen.")
                 step = replace(step, unmanaged={k: v for k, v in step.unmanaged.items() if k != "file"})
         steps.append(step)
-    plan = await build_plan(draft, client, recipe_id, replace(snapshot, steps=tuple(steps)))
+    plan = await _build(draft, client, recipe_id, replace(snapshot, steps=tuple(steps)), listings)
     plan.warnings += warnings
     return plan
 
 
-async def build_plan(draft: Draft, client: TandoorClient, recipe_id: int | None = None,
-                     snapshot: Recipe | None = None) -> Plan:
-    """recipe_id given: an update of that recipe, or a restore if build_restore gives a snapshot. TandoorNotFound
-    propagates."""
+async def build_plan(draft: Draft, client: TandoorClient, recipe_id: int | None = None) -> Plan:
+    """recipe_id given: an update of that recipe. TandoorNotFound if it is gone."""
+    return await _build(draft, client, recipe_id, None, await _listings(client))
+
+
+async def _build(draft: Draft, client: TandoorClient, recipe_id: int | None, snapshot: Recipe | None,
+                 listings: _Listings) -> Plan:
     target = None
     if recipe_id is not None:
         try:
             target = parse_recipe(await client.recipe(recipe_id))
         except TandoorNotFound:
             raise TandoorNotFound(f"Rezept {recipe_id} nicht gefunden") from None
-    foods, units, food_aliases, unit_aliases, name_taken, stored_keywords = await asyncio.gather(
-        client.foods(), client.units(), client.aliases("FOOD_ALIAS"), client.aliases("UNIT_ALIAS"),
-        client.recipe_name_exists(draft.name, exclude_id=recipe_id), client.keywords(),
-    )
-    matches = DraftMatches(draft, Stored(foods, units, food_aliases, unit_aliases))
-    keywords = match_keywords(keyword_names(draft, target), stored_keywords)
+    name_taken = await client.recipe_name_exists(draft.name, exclude_id=recipe_id)
+    matches = DraftMatches(draft, listings.stored)
+    names = keyword_names(draft, target) if snapshot is None else [k.name for k in snapshot.keywords]
+    keywords = match_keywords(names, listings.keywords)
     items: list[PlanItem] = []
     base_recipes: dict[int, Recipe] = {}
     copies: dict[int, Step] = {}

@@ -7,7 +7,7 @@ import pytest
 from fake_client import FakeClient
 from recipe_fixtures import BOLOGNESE, LASAGNE
 from tandoor_mcp.draft import Draft
-from tandoor_mcp.matching import Use
+from tandoor_mcp.matching import Rename, Use
 from tandoor_mcp.planner import NO_CHANGES, build_plan, build_restore
 from tandoor_mcp.recipe import editable_draft, parse_recipe
 from tandoor_mcp.saver import SaveError, save_plan
@@ -249,9 +249,15 @@ async def _with_an_update_that(client, store, change, **changes):
     lambda p: p["steps"][1]["ingredients"][0].update(id=None),
     lambda p: p["steps"][1]["ingredients"][1]["food"].update(id=UNKNOWN_ID),
     lambda p: p["steps"][1]["ingredients"][0].update(amount="251"),
+    lambda p: p["steps"][1]["ingredients"][0].update(amount="250.0002"),
+    lambda p: p["steps"][1]["ingredients"][0].update(unit=None),
+    lambda p: p["steps"][1]["ingredients"][0].update(note="grob"),
     lambda p: p["steps"][1].update(show_as_header=False),
     lambda p: p["steps"][1].update(name="Anders"),
-], ids=["row dropped", "food ignored", "amount", "unmanaged field", "name"])
+    lambda p: p["steps"][1].update(instruction="Anders."),
+    lambda p: p["steps"][1].update(time=99),
+], ids=["row dropped", "food ignored", "amount", "slightly different amount", "unit", "note", "unmanaged field", "name",
+        "instruction", "time"])
 async def test_what_tandoor_saved_differently_is_a_warning_naming_the_snapshot(client, store, change):
     client.recipes[40]["steps"][1]["ingredients"].append(client._add_row(
         "ingredient", client.recipes[40]["steps"][1]["ingredients"][0], {"id": 990, "food": {
@@ -432,11 +438,95 @@ async def test_restoring_the_current_state_changes_nothing(client, store):
     assert (await _restore(client, store, snapshot_id)).warnings == [NO_CHANGES]
 
 
-async def test_restore_can_need_a_decision(client, store):
-    snapshot_id = await _saved(client, store, steps=[{"name": "Neu", "ingredients": [{"food": "Mehl", "amount": 1}]}])
-    client.rename("food", "Lasagneplatten", "Lasagneplatte frisch")
+async def _mehl_removed(client, store) -> str:
+    """A step with 1 g Mehl was removed; returns the snapshot of the recipe that still had it."""
+    client.recipes[40]["keywords"].append({"id": client.add("keyword", "Ofen").id, "name": "Ofen"})
+    client.recipes[40]["steps"] = [client._add_row("step", {}, {**client.recipes[40]["steps"][1], "ingredients": [
+        client._add_row("ingredient", client.recipes[40]["steps"][1]["ingredients"][0], {
+            "id": None, "food": {"id": client.food("Mehl").id, "name": "Mehl"}})]})]
+    return await _saved(client, store, keywords=[], steps=[{"name": "Neu", "ingredients": [{"food": "Zwiebel"}]}])
+
+
+@pytest.mark.parametrize("taken", [False, True], ids=["renamed", "old name taken by another"])
+@pytest.mark.parametrize("kind,old", [("food", "Mehl"), ("unit", "g"), ("keyword", "Ofen")])
+async def test_restore_finds_what_was_renamed_since(client, store, kind, old, taken):
+    snapshot_id = await _mehl_removed(client, store)
+    stored = client.add(kind, old)
+    client.rename(kind, old, "Umbenannt")
+    if taken:
+        client.add(kind, old)
+    before = {k: list(v) for k, v in client._objects.items()}
     plan = await _restore(client, store, snapshot_id)
+    summary = plan.summary()
+    assert summary["unsure"] == summary["new"] == summary["new_keywords"] == []
+    assert (await save_plan(plan, {}, client, URL, store)).warnings == []
+    recipe = await client.recipe(40)
+    used = recipe["keywords"] if kind == "keyword" else [recipe["steps"][0]["ingredients"][0][kind]]
+    assert (stored.id, "Umbenannt") in [(o["id"], o["name"]) for o in used]
+    assert client._objects == before and client.renamed == client.implicitly_created == []
+
+
+async def test_restore_creates_a_deleted_food_or_uses_another_after_a_decision(client, store):
+    snapshot_id = await _mehl_removed(client, store)
+    client.rename("food", "Mehl", "Yuzukosho")
+    client.recipes[40]["steps"][0]["ingredients"][0]["food"] = {"id": client.food("Zwiebel").id, "name": "Zwiebel"}
+    snapshot = parse_recipe(store.load(40, snapshot_id)["recipe"])
+    client.remove("food", "Yuzukosho")
+    client.add("food", "Mehl")  # created again under the same name
+    assert (await build_restore(snapshot, client, 40)).summary()["unsure"] == []
+    client.remove("food", "Mehl")
+    client.add("food", "Mehle")
+    plan = await build_restore(snapshot, client, 40)
     [unsure] = plan.summary()["unsure"]
-    await save_plan(plan, {unsure["key"]: Use(use=client.food("Lasagneplatte frisch").id)}, client, URL, store)
-    assert client.renamed == []
-    assert (await client.recipe(40))["steps"][1]["ingredients"][0]["food"]["name"] == "Lasagneplatte frisch"
+    assert unsure["input"] == "Mehl"
+    await save_plan(plan, {unsure["key"]: Use(use=client.food("Mehle").id)}, client, URL, store)
+    assert (await client.recipe(40))["steps"][0]["ingredients"][0]["food"]["name"] == "Mehle"
+
+
+async def test_restore_keeps_the_spelling_of_the_base_keyword(client, store):
+    client.add("keyword", "Grundrezept")
+    mine = client.add("keyword", "grundrezept")
+    client.recipes[40]["keywords"] = [{"id": mine.id, "name": mine.name}]
+    client.recipes[40]["steps"].pop(0)
+    snapshot_id = await _saved(client, store, is_base_recipe=False)
+    assert client.recipes[40]["keywords"] == []
+    await save_plan(await _restore(client, store, snapshot_id), {}, client, URL, store)
+    assert [k["id"] for k in client.recipes[40]["keywords"]] == [mine.id]
+
+
+async def test_restore_creates_a_deleted_keyword_again(client, store):
+    snapshot_id = await _mehl_removed(client, store)
+    client.remove("keyword", "Ofen")
+    plan = await _restore(client, store, snapshot_id)
+    assert [k["name"] for k in plan.summary()["new_keywords"]] == ["Ofen"]
+    assert (await save_plan(plan, {}, client, URL, store)).warnings == []
+    assert {k["name"] for k in client.recipes[40]["keywords"]} == {"Pasta", "Ofen"}
+
+
+async def test_restore_under_another_name_if_the_old_one_is_taken(client, store):
+    snapshot_id = await _saved(client, store, name="Auflauf")
+    client.add_recipe({"id": 41, "name": "Lasagne", "steps": []}, base=False)
+    plan = await _restore(client, store, snapshot_id)
+    await save_plan(plan, {"recipe_name": Rename(rename="Lasagne alt")}, client, URL, store)
+    assert client.recipes[40]["name"] == "Lasagne alt"
+
+
+async def test_restore_brings_back_a_file_renamed_since(client, store):
+    _layered(client)
+    snapshot_id = store.write(await client.recipe(40), "update", "p", "")
+    client.recipes[40]["steps"][1]["file"] = None
+    [file_id] = client.files
+    client.files[file_id] = "neu.pdf"
+    plan = await _restore(client, store, snapshot_id)
+    assert plan.changes["steps"] == [{"step": "Schichten", "status": "changed", "file": [None, "neu.pdf"]}]
+
+
+async def test_restore_lists_foods_units_and_keywords_once(client, store):
+    snapshot_id, calls = await _saved(client, store, servings=6), []
+    for name in ("foods", "units", "keywords"):
+        def counted(name=name, original=getattr(client, name)):
+            calls.append(name)
+            return original()
+        setattr(client, name, counted)
+    await _restore(client, store, snapshot_id)
+    assert sorted(calls) == ["foods", "keywords", "units"]

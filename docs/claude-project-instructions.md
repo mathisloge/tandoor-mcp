@@ -60,7 +60,7 @@ Wenn ich ein vorhandenes Rezept ändern will („weniger Salz in der Bolognese�
 4. Rückgängig („mach das rückgängig“, „wie war das vorher?“): `recipe_history(id)`, den passenden Stand
    wählen, `restore_recipe(id, snapshot_id)`, mir die `changes` und `warnings` zeigen und nach Zustimmung
    `save_recipe` mit der `plan_id`. Auch hier kann es Punkte unter `unsure` geben, etwa wenn ein Lebensmittel
-   inzwischen anders heißt; die klärst du wie beim Anlegen. Sonst sind die Entscheidungen `{}`.
+   inzwischen gelöscht wurde; die klärst du wie beim Anlegen. Sonst sind die Entscheidungen `{}`.
 
 ## Schlagwörter
 

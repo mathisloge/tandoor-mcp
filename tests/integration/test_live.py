@@ -463,3 +463,30 @@ async def test_file_by_id(client):
     assert (await client.file(file["id"]))["name"] == "Testdatei"
     with pytest.raises(TandoorNotFound):
         await client.file(999_999_999)
+
+
+async def test_restore_finds_what_was_renamed_since(client, tmp_path):
+    from tandoor_mcp.planner import build_restore
+    from tandoor_mcp.recipe import parse_recipe
+    from tandoor_mcp.snapshots import SnapshotStore
+
+    s, store = uuid.uuid4().hex[:6], SnapshotStore(tmp_path)
+    names = {"food": f"Testmehl {s}", "unit": f"Testbecher {s}", "keyword": f"Testwort {s}"}
+    recipe_id = await _save(client, {"name": f"Testumbenannt {s}", "keywords": [names["keyword"]], "steps": [
+        {"name": "Eins", "ingredients": [{"food": names["food"], "unit": names["unit"], "amount": 1}]}]})
+    before = await client.recipe(recipe_id)
+    plan = await _update(client, recipe_id, store, lambda draft: {
+        **draft, "keywords": [], "steps": [{"name": "Zwei", "instruction": "Anders."}]})
+    snapshot_id = (await _save_plan(client, plan, store)).snapshot_id
+    for kind, name in names.items():
+        [old_id] = _used(before, kind)
+        await client._request("PATCH", f"/api/{kind}/{old_id}/", json={"name": f"{name} neu"})
+        await client._request("POST", f"/api/{kind}/", json={"name": name})  # the old name now means something else
+    plan = await build_restore(parse_recipe(store.load(recipe_id, snapshot_id)["recipe"]), client, recipe_id)
+    summary = plan.summary()
+    assert summary["unsure"] == summary["new"] == summary["new_keywords"] == []
+    assert (await _save_plan(client, plan, store)).warnings == []
+    after = await client.recipe(recipe_id)
+    assert all(_used(after, kind) == _used(before, kind) for kind in names)
+    for kind, name in names.items():
+        assert (await client._request("GET", f"/api/{kind}/{_used(after, kind)[0]}/"))["name"] == f"{name} neu"
