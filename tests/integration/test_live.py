@@ -110,7 +110,8 @@ async def _save(client, draft: dict) -> int:
     """Plan and save, creating whatever the empty test space does not have yet (units included)."""
     from tandoor_mcp.draft import Draft
     from tandoor_mcp.planner import build_plan
-    from tandoor_mcp.saver import Create, save_plan
+    from tandoor_mcp.matching import Create
+    from tandoor_mcp.saver import save_plan
 
     plan = await build_plan(Draft(**draft), client)
     assert plan.summary()["errors"] == []
@@ -148,7 +149,8 @@ async def test_lasagne_shopping_amounts(client):
 
 async def _save_plan(client, plan, store=None):
     """Save a plan, creating whatever the test space does not have yet (units included)."""
-    from tandoor_mcp.saver import Create, save_plan
+    from tandoor_mcp.matching import Create
+    from tandoor_mcp.saver import save_plan
 
     assert plan.summary()["errors"] == [], plan.summary()["errors"]
     decisions = {i.key: Create(create=True) for i in plan.items if i.status == "unsure" and i.kind in ("food", "unit")}
@@ -277,3 +279,66 @@ async def test_keyword_usage_counts_in_test_space(client):
         await client.create_recipe(_recipe(f"Testzählung {s} {i}", [_step([_ing(f"Testmehl {s}", "1")])], [word]))
     usage = {k["name"]: k["recipes"] for k in await client.keyword_usage()}
     assert usage[word] == 2
+
+
+# --- near-duplicates --------------------------------------------------------------------------------------------
+
+async def _near_duplicates(client, kind: str, s: str) -> tuple[dict, dict]:
+    first, second = {"food": (f"Sahne {s}", f"sahne {s}"), "unit": (f"Stk {s}", f"Stk {s}."),
+                     "keyword": (f"Comfort Food {s}", f"Comfort-Food {s}")}[kind]
+    a = await client._request("POST", f"/api/{kind}/", json={"name": first})
+    # Creating "sahne" next to "Sahne" returns "Sahne"; a rename gets past that.
+    b = await client._request("POST", f"/api/{kind}/", json={"name": f"Vorläufig {s}"})
+    b = await client._request("PATCH", f"/api/{kind}/{b['id']}/", json={"name": second})
+    assert a["id"] != b["id"] and (a["name"], b["name"]) == (first, second)
+    return a, b
+
+
+def _used(recipe: dict, kind: str) -> list[int]:
+    if kind == "keyword":
+        return sorted(k["id"] for k in recipe["keywords"])
+    return [i[kind]["id"] for step in recipe["steps"] for i in step["ingredients"]]
+
+
+@pytest.mark.parametrize("kind", ["food", "unit", "keyword"])
+async def test_near_duplicates_survive_plan_and_save(client, tmp_path, kind):
+    from tandoor_mcp.diff import is_empty
+    from tandoor_mcp.draft import Draft
+    from tandoor_mcp.planner import build_plan
+    from tandoor_mcp.snapshots import SnapshotStore
+
+    s = uuid.uuid4().hex[:6]
+    a, b = await _near_duplicates(client, kind, s)
+    names = [a["name"], b["name"]]
+    draft = {"name": f"Testdublette {s}", "servings": 2, "keywords": names if kind == "keyword" else [], "steps": [
+        {"name": "Eins", "ingredients": [{"food": n if kind == "food" else f"Testmehl {s}",
+                                          "unit": n if kind == "unit" else None, "amount": 1} for n in names]}]}
+    plan = await build_plan(Draft(**draft), client)
+    assert plan.summary()["unsure"] == [] and plan.new_keywords == []
+    recipe_id = (await _save_plan(client, plan)).recipe_id
+    assert _used(await client.recipe(recipe_id), kind) == [a["id"], b["id"]]
+
+    store = SnapshotStore(tmp_path)
+    plan = await _update(client, recipe_id, store)
+    assert plan.summary()["unsure"] == [] and is_empty(plan.changes), plan.changes
+    plan = await _update(client, recipe_id, store, lambda draft: {**draft, "servings": 6})
+    assert plan.changes["recipe"] == {"servings": [2, 6]} and plan.changes["steps"] == []
+    await _save_plan(client, plan, store)
+    after = await client.recipe(recipe_id)
+    assert after["servings"] == 6 and _used(after, kind) == [a["id"], b["id"]]
+    assert [(await client._request("GET", f"/api/{kind}/{o['id']}/"))["name"] for o in (a, b)] == names
+
+
+async def test_rename_to_an_existing_food_uses_it(client):
+    from tandoor_mcp.draft import Draft
+    from tandoor_mcp.matching import Rename
+    from tandoor_mcp.planner import build_plan
+    from tandoor_mcp.saver import save_plan
+
+    s = uuid.uuid4().hex[:6]
+    food = await client.create_food(f"Testlauch {s}", None)
+    plan = await build_plan(Draft(name=f"Testumbenennung {s}", steps=[
+        {"ingredients": [{"food": f"junger Testlauch {s}", "amount": 1}]}]), client)
+    [item] = plan.summary()["unsure"]
+    saved = await save_plan(plan, {item["key"]: Rename(rename=food.name.upper())}, client, "https://cook.example.com")
+    assert saved.created_foods == [] and _used(await client.recipe(saved.recipe_id), "food") == [food.id]
