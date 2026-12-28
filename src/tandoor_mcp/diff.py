@@ -24,8 +24,8 @@ INGREDIENTS_REORDERED = "Reihenfolge der Zutaten geändert"
 
 @dataclass(frozen=True)
 class _Ingredient:
-    key: tuple
-    food: str
+    is_header: bool
+    food: str  # a header's text
     amount: Decimal | None
     unit: str
     note: str
@@ -41,7 +41,7 @@ class _Ingredient:
 
     def line(self) -> str:
         """"1 Stk Karotte (gewürfelt)": an ingredient that was added or removed."""
-        return f"Überschrift „{self.food}“" if self.key[0] == "header" else self._text(self.unit, self.food)
+        return f"Überschrift „{self.food}“" if self.is_header else self._text(self.unit, self.food)
 
 
 @dataclass(frozen=True)
@@ -57,7 +57,7 @@ class _Step:
 
 
 def _numbered(keys: list[tuple]) -> list[tuple]:
-    """Repeated keys (two "Soße" steps, two salt lines) get an occurrence number, so pairing stays stable."""
+    """Repeated keys (two "Soße" steps) get an occurrence number, so pairing stays stable."""
     seen: Counter = Counter()
     out = []
     for k in keys:
@@ -67,16 +67,30 @@ def _numbered(keys: list[tuple]) -> list[tuple]:
 
 
 def _ingredients(ingredients: tuple[Ingredient, ...]) -> tuple[_Ingredient, ...]:
-    items = []
+    out = []
     for ing in ingredients:
         note = ing.note.strip()
         if ing.is_header:
-            items.append((("header", normalize(note)), note, None, "", ""))
+            out.append(_Ingredient(True, note, None, "", ""))
         else:
             food, unit = (o.name if o else "" for o in (ing.food, ing.unit))
-            items.append((("food", normalize(food)), food, ing.amount, unit, note))
-    keys = _numbered([i[0] for i in items])
-    return tuple(_Ingredient(k, *rest) for k, (_, *rest) in zip(keys, items))
+            out.append(_Ingredient(False, food, ing.amount, unit, note))
+    return tuple(out)
+
+
+def _pair_ingredients(old: tuple[_Ingredient, ...], new: tuple[_Ingredient, ...]) -> dict[int, int]:
+    """Position in new -> position in old of the same ingredient. The exact name decides first, so near-duplicates
+    are not mixed up; what is left pairs by normalized name. Repeated names (two salt lines) pair in their order."""
+    pairs: dict[int, int] = {}
+    for key in (lambda i: (i.is_header, i.food), lambda i: (i.is_header, normalize(i.food) or i.food)):
+        free: dict[tuple, list[int]] = {}
+        for at, ing in enumerate(old):
+            if at not in pairs.values():
+                free.setdefault(key(ing), []).append(at)
+        for at, ing in enumerate(new):
+            if at not in pairs and free.get(key(ing)):
+                pairs[at] = free[key(ing)].pop(0)
+    return pairs
 
 
 def _lines(text: str) -> tuple[str, ...]:
@@ -98,22 +112,23 @@ def _steps(steps: tuple[Step, ...]) -> list[_Step]:
 
 
 def _ingredient_lines(old: tuple[_Ingredient, ...], new: tuple[_Ingredient, ...]) -> list[str]:
-    before = {i.key: i for i in old}
-    after = {i.key: i for i in new}
+    pairs = _pair_ingredients(old, new)
     lines = []
-    for ing in new:
-        prev = before.get(ing.key)
-        if prev is None:
+    for at, ing in enumerate(new):
+        if at not in pairs:
             lines.append(f"+ {ing.line()}")
-        elif ing.key[0] == "header":
+            continue
+        prev = old[pairs[at]]
+        if ing.is_header:
             if prev.food != ing.food:  # same text after normalizing, different spelling
                 lines.append(f"Überschrift „{prev.food}“ → „{ing.food}“")
         elif prev.food != ing.food:  # near-duplicates are different foods
             lines.append(f"{prev.line()} → {ing.line()}")
         elif (prev.amount, prev.unit, prev.note) != (ing.amount, ing.unit, ing.note):
             lines.append(f"{ing.food}: {prev.quantity() or 'ohne Menge'} → {ing.quantity() or 'ohne Menge'}")
-    lines += [f"− {ing.line()}" for ing in old if ing.key not in after]
-    if [i.key for i in old if i.key in after] != [i.key for i in new if i.key in before]:
+    lines += [f"− {ing.line()}" for at, ing in enumerate(old) if at not in pairs.values()]
+    order = [pairs[at] for at in sorted(pairs)]
+    if order != sorted(order):
         lines.append(INGREDIENTS_REORDERED)
     return lines
 
@@ -171,7 +186,7 @@ def _pair_unnamed(old: list[_Step], new: list[_Step]) -> tuple[list[_Step], list
     new_at = [i for i, s in enumerate(new) if s.key[0] == "pos"]
 
     def signature(step: _Step) -> tuple:
-        return step.lines, tuple(i.key for i in step.ingredients)
+        return step.lines, tuple((i.is_header, i.food) for i in step.ingredients)
 
     matcher = difflib.SequenceMatcher(None, [signature(old[i]) for i in old_at], [signature(new[i]) for i in new_at],
                                       autojunk=False)

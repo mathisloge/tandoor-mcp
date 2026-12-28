@@ -1,5 +1,7 @@
 """diff_recipe compares a recipe as Tandoor has it with the one a draft describes."""
 
+import pytest
+
 from recipe_fixtures import BASE, copy_json, drafted, header_json, ingredient_json
 from tandoor_mcp.diff import diff_recipe, is_empty, summarize
 from tandoor_mcp.draft import Draft
@@ -197,6 +199,19 @@ def test_duplicate_ingredient_lines_pair_by_occurrence():
     current = _current([_step("A", [_got("Salz", 1, "TL"), _got("Salz", 2, "TL")])])
     new = _new([_step("A", [_sent("Salz", 1, "TL"), _sent("Salz", 3, "TL")])])
     assert _only_step(diff_recipe(current, new))["ingredients"] == ["Salz: 2 TL → 3 TL"]
+
+
+@pytest.mark.parametrize("sent,lines", [
+    ([("sahne", 2)], ["− 1 g Sahne"]),
+    ([("Sahne", 1)], ["− 2 g sahne"]),
+    ([("sahne", 2), ("Sahne", 1)], ["Reihenfolge der Zutaten geändert"]),
+    ([("Sahne", 1), ("SAHNE", 2)], ["2 g sahne → 2 g SAHNE"]),
+    ([("SAHNE", 5), ("sahne", 2)], ["1 g Sahne → 5 g SAHNE"]),
+])
+def test_near_duplicate_ingredients_pair_by_exact_name_first(sent, lines):
+    current = _current([_step("A", [_got("Sahne", 1), _got("sahne", 2)])])
+    changes = diff_recipe(current, _new([_step("A", [_sent(food, amount) for food, amount in sent])]))
+    assert _only_step(changes)["ingredients"] == lines
 
 
 def test_change_inside_duplicate_step_names():
