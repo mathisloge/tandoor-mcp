@@ -57,15 +57,26 @@ jobs:
             21) echo "Nothing to release" ;; # only commits without a version effect
             *) cat "$RUNNER_TEMP/notes.md"; exit "$code" ;;
           esac
-      - name: Build, tag, publish
+      - name: Build image
         if: steps.bump.outputs.version
+        run: docker build --pull -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .
         env:
           VERSION: ${{ steps.bump.outputs.version }}
+      - name: Push image # before the tag: a tag must never exist without its image
+        if: steps.bump.outputs.version
+        shell: bash # with pipefail
         run: |
-          docker build --pull -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          # A tag must never exist without its image, so the image goes first.
-          docker push "$IMAGE:$VERSION"
-          docker push "$IMAGE:latest"
+          for tag in "$VERSION" latest; do
+            docker push "$IMAGE:$tag" 2>&1 | tee "$RUNNER_TEMP/push.log" \
+              || { echo "::error::docker push $tag: $(tail -n 1 "$RUNNER_TEMP/push.log")"; exit 1; }
+          done
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+      - name: Tag and release
+        if: steps.bump.outputs.version
+        run: |
           git push --atomic origin HEAD:main "v$VERSION"
           gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
