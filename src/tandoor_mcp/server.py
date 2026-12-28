@@ -12,9 +12,9 @@ from fastmcp.server.auth import AuthProvider
 
 from tandoor_mcp.auth import AllowedUserMiddleware, build_auth
 from tandoor_mcp.draft import Draft
-from tandoor_mcp.editable import NotEditable, editable_recipe, recipe_to_draft
 from tandoor_mcp.matching import Named
 from tandoor_mcp.planner import PlanKind, PlanStore, build_plan
+from tandoor_mcp.recipe import NotEditable, editable_draft, parse_recipe
 from tandoor_mcp.saver import Decision, SaveError, save_plan
 from tandoor_mcp.snapshots import SnapshotStore
 from tandoor_mcp.tandoor import TandoorClient, TandoorError, TandoorNotFound
@@ -58,32 +58,6 @@ def _named(n: Named) -> dict:
     return {"id": n.id, "name": n.name, "plural_name": n.plural_name}
 
 
-def _ingredient_line(ing: dict) -> str:
-    if ing.get("is_header"):
-        return f"## {ing.get('note', '')}"
-    parts = []
-    if not ing.get("no_amount") and ing.get("amount"):
-        parts.append(f"{ing['amount']:g}" if isinstance(ing["amount"], float) else str(ing["amount"]))
-    if ing.get("unit"):
-        parts.append(ing["unit"]["name"])
-    if ing.get("food"):
-        parts.append(ing["food"]["name"])
-    if ing.get("note"):
-        parts.append(f"({ing['note']})")
-    return " ".join(parts)
-
-
-def _readable(recipe: dict) -> dict:
-    """A read-only view for recipes get_recipe cannot turn into a draft."""
-    return {
-        "name": recipe["name"], "servings": recipe.get("servings"),
-        "keywords": [k["name"] for k in recipe.get("keywords") or []],
-        "steps": [{"name": s.get("name") or "", "instruction": s.get("instruction") or "",
-                   "ingredients": [_ingredient_line(i) for i in s.get("ingredients") or []]}
-                  for s in sorted(recipe.get("steps") or [], key=lambda s: s.get("order", 0))],
-    }
-
-
 def _message(e: Exception) -> str:
     return str(e.args[0]) if isinstance(e, KeyError) and e.args else str(e)
 
@@ -109,11 +83,11 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
     async def list_base_recipes(query: str | None = None) -> list[dict]:
         """Grundrezepte (Schlagwort „Grundrezept“) mit id, Portionen und Zutaten. Optional nach Namen filtern."""
         try:
-            recipes = await client.base_recipes(query)
+            recipes = [parse_recipe(r) for r in await client.base_recipes(query)]
         except TandoorError as e:
             raise ToolError(str(e)) from None
-        return [{"id": r["id"], "name": r["name"], "servings": r.get("servings"),
-                 "ingredients": [_ingredient_line(i) for s in r.get("steps", []) for i in s.get("ingredients", [])]}
+        return [{"id": r.id, "name": r.name, "servings": r.servings,
+                 "ingredients": [i.readable() for s in r.steps for i in s.ingredients]}
                 for r in recipes]
 
     @app.tool
@@ -124,17 +98,17 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
         aufgebaut. draft ist null, wenn sich das Rezept nicht ändern lässt (Grund unter warnings); dann steht es
         nur zum Lesen unter recipe."""
         try:
-            recipe = await client.recipe(id)
+            recipe = parse_recipe(await client.recipe(id))
             try:
-                draft, warnings = await editable_recipe(recipe, client)
+                draft, warnings = await editable_draft(recipe, client)
             except NotEditable as e:
                 draft, warnings = None, [str(e)]
         except TandoorNotFound:
             raise ToolError(f"Rezept {id} nicht gefunden") from None
         except TandoorError as e:
             raise ToolError(str(e)) from None
-        out = {"id": recipe["id"], "updated_at": recipe.get("updated_at"), "draft": draft, "warnings": warnings}
-        return out if draft is not None else {**out, "recipe": _readable(recipe)}
+        out = {"id": recipe.id, "updated_at": recipe.updated_at, "draft": draft, "warnings": warnings}
+        return out if draft is not None else {**out, "recipe": recipe.readable()}
 
     @app.tool
     async def search_foods(text: str) -> list[dict]:
@@ -218,7 +192,7 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
         except (OSError, ValueError) as e:  # ValueError: the file is not valid JSON
             raise ToolError(f"Snapshot {snapshot_id} ist nicht lesbar: {e}") from None
         try:
-            draft = Draft(**recipe_to_draft(snapshot["recipe"], {}, literal=True)[0])
+            draft = Draft(**parse_recipe(snapshot["recipe"]).literal_draft())
         except (KeyError, TypeError, ValueError) as e:  # ValueError covers NotEditable and pydantic's ValidationError
             raise ToolError(f"Snapshot {snapshot_id} lässt sich nicht wiederherstellen: {e}") from None
         return await plan_and_keep(draft, recipe_id, "restore")

@@ -8,10 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from tandoor_mcp.diff import diff_recipe, is_empty, summarize
 from tandoor_mcp.draft import BaseRecipeStepIn
-from tandoor_mcp.expand import ExpansionError, draft_steps, expand_base_step
 from tandoor_mcp.matching import Named
-from tandoor_mcp.normalize import normalize
-from tandoor_mcp.planner import Plan, PlanItem, is_base_recipe, keyword_names, recipe_payload
+from tandoor_mcp.planner import Plan, PlanItem, item_key
+from tandoor_mcp.recipe import (NotCopyable, Recipe, Step, copy_step, draft_recipe, keyword_names,
+                                 parse_recipe)
 from tandoor_mcp.snapshots import SnapshotStore
 from tandoor_mcp.tandoor import TandoorClient, TandoorError, TandoorNotFound
 
@@ -76,7 +76,7 @@ def _check_decisions(plan: Plan, decisions: dict[str, Decision]) -> None:
 def _plural(plan: Plan, key: str) -> str | None:
     for step in plan.draft.steps:
         for ing in getattr(step, "ingredients", []):
-            if f"food:{normalize(ing.food)}" == key and ing.plural:
+            if item_key("food", ing.food) == key and ing.plural:
                 return ing.plural
     return None
 
@@ -112,23 +112,23 @@ def _resolve(plan: Plan, decisions: dict[str, Decision], foods: list[Named], uni
     return res
 
 
-async def _fresh_base_steps(plan: Plan, client: TandoorClient) -> dict[int, dict]:
-    steps: dict[int, dict] = {}
+async def _fresh_copies(plan: Plan, client: TandoorClient) -> dict[int, Step]:
+    copies: dict[int, Step] = {}
     for index, step in enumerate(plan.draft.steps):
         if not isinstance(step, BaseRecipeStepIn):
             continue
         planned = plan.base_recipes[index]
         try:
-            base = await client.recipe(planned["id"])
+            base = parse_recipe(await client.recipe(planned.id))
         except TandoorNotFound:
-            raise SaveError(f"Grundrezept „{planned['name']}“ wurde gelöscht — bitte neu planen") from None
-        if not is_base_recipe(base):
-            raise SaveError(f"„{base['name']}“ ist kein Grundrezept mehr — bitte neu planen")
+            raise SaveError(f"Grundrezept „{planned.name}“ wurde gelöscht — bitte neu planen") from None
+        if not base.is_base_recipe:
+            raise SaveError(f"„{base.name}“ ist kein Grundrezept mehr — bitte neu planen")
         try:
-            steps[index] = expand_base_step(step, base, index)
-        except ExpansionError as e:
+            copies[index] = copy_step(step, base)
+        except NotCopyable as e:
             raise SaveError(str(e)) from None
-    return steps
+    return copies
 
 
 def _ambiguous(names: set[str], foods: list[Named]) -> list[str]:
@@ -146,9 +146,9 @@ def _ambiguous(names: set[str], foods: list[Named]) -> list[str]:
     return warnings
 
 
-async def _stored_keywords(names: list[str], client: TandoorClient) -> list[dict]:
+async def _stored_keywords(names: list[str], client: TandoorClient) -> list[str]:
     """Keywords in their stored spelling, so "hauptspeise" does not create a second "Hauptspeise"."""
-    return [{"name": await client.keyword_name(k) or k} for k in names]
+    return [await client.keyword_name(k) or k for k in names]
 
 
 @dataclass
@@ -172,9 +172,9 @@ async def _create_objects(res: _Resolution, client: TandoorClient, writes: _Writ
                 writes.created[kind].append(obj.name)
 
 
-def _result(recipe_id: int, public_url: str, steps: list[dict], foods: list[Named], res: _Resolution, writes: _Writes,
+def _result(recipe_id: int, public_url: str, saved: Recipe, foods: list[Named], res: _Resolution, writes: _Writes,
             snapshot_id: str | None = None) -> SaveResult:
-    referenced = {i["food"]["name"] for s in steps for i in s["ingredients"] if i["food"]}
+    referenced = {i.food for s in saved.steps for i in s.ingredients if i.food is not None}
     created_foods = [writes.objects[k] for k in res.create if k.startswith("food:")]
     return SaveResult(recipe_id, f"{public_url.rstrip('/')}/recipe/{recipe_id}", writes.created["food"],
                       writes.created["unit"], _ambiguous(referenced, foods + created_foods), snapshot_id)
@@ -199,14 +199,15 @@ async def save_plan(plan: Plan, decisions: dict[str, Decision], client: TandoorC
 
 async def _create(plan: Plan, res: _Resolution, client: TandoorClient, public_url: str,
                   foods: list[Named]) -> SaveResult:
-    base_steps = await _fresh_base_steps(plan, client)
+    copies = await _fresh_copies(plan, client)
     draft = plan.draft
     writes = _Writes(dict(res.existing))
     try:
         await _create_objects(res, client, writes)
         keywords = await _stored_keywords(keyword_names(draft), client)
-        steps = draft_steps(draft, base_steps, lambda key: writes.objects[key].name)
-        recipe = await client.create_recipe({**recipe_payload(draft, res.recipe_name, keywords, steps), "internal": True})
+        recipe = draft_recipe(draft, res.recipe_name, keywords, copies,
+                              lambda kind, name: writes.objects[item_key(kind, name)].name)
+        created = parse_recipe(await client.create_recipe(recipe.create_payload()))
     except TandoorError as e:
         note = writes.note()
         # Tandoor creates a recipe with its steps without a transaction: a timeout or 5xx can leave part of it.
@@ -216,31 +217,32 @@ async def _create(plan: Plan, res: _Resolution, client: TandoorClient, public_ur
         except TandoorError:
             pass
         raise SaveError(f"Speichern in Tandoor fehlgeschlagen: {e}.{note}") from None
-    return _result(recipe["id"], public_url, steps, foods, res, writes)
+    return _result(created.id, public_url, recipe, foods, res, writes)
 
 
 async def _update(plan: Plan, res: _Resolution, client: TandoorClient, public_url: str, foods: list[Named],
                   snapshots: SnapshotStore) -> SaveResult:
     try:
-        current = await client.recipe(plan.recipe_id)
+        current_json = await client.recipe(plan.recipe_id)
     except TandoorNotFound:
-        raise SaveError(f"„{plan.target['name']}“ wurde inzwischen gelöscht — nichts gespeichert") from None
+        raise SaveError(f"„{plan.target.name}“ wurde inzwischen gelöscht — nichts gespeichert") from None
+    current = parse_recipe(current_json)
     # updated_at alone misses edits made through Tandoor's ingredient endpoints, which never touch the recipe row;
     # comparing the content as well means the PATCH can only overwrite what the user saw in the diff.
-    stamp = plan.target.get("updated_at")
-    if not stamp or current.get("updated_at") != stamp or not is_empty(diff_recipe(plan.target, current)):
-        raise SaveError(f"„{current['name']}“ wurde inzwischen geändert — bitte neu planen")
-    base_steps = await _fresh_base_steps(plan, client)
+    stamp = plan.target.updated_at
+    if not stamp or current.updated_at != stamp or not is_empty(diff_recipe(plan.target, current)):
+        raise SaveError(f"„{current.name}“ wurde inzwischen geändert — bitte neu planen")
+    copies = await _fresh_copies(plan, client)
     draft = plan.draft
     keywords = await _stored_keywords(keyword_names(draft), client)
 
     planned = {**{k: o.name for k, o in res.existing.items()}, **{k: name for k, (name, _) in res.create.items()}}
-    changes = diff_recipe(current, recipe_payload(draft, res.recipe_name, keywords,
-                                                  draft_steps(draft, base_steps, planned.__getitem__)))
+    changes = diff_recipe(current, draft_recipe(draft, res.recipe_name, keywords, copies,
+                                                lambda kind, name: planned[item_key(kind, name)]))
     if is_empty(changes):
         raise SaveError("Keine Änderungen gegenüber dem Stand in Tandoor — nichts gespeichert")
     try:
-        snapshot_id = snapshots.write(current, plan.kind, plan.id, summarize(changes))
+        snapshot_id = snapshots.write(current_json, plan.kind, plan.id, summarize(changes))
     except OSError as e:
         raise SaveError(f"Snapshot konnte nicht geschrieben werden, nichts geändert: {e}") from None
 
@@ -249,10 +251,11 @@ async def _update(plan: Plan, res: _Resolution, client: TandoorClient, public_ur
         await _create_objects(res, client, writes)
     except TandoorError as e:
         raise SaveError(f"Speichern in Tandoor fehlgeschlagen: {e}. Das Rezept wurde nicht geändert.{writes.note()}") from None
-    steps = draft_steps(draft, base_steps, lambda key: writes.objects[key].name)
+    recipe = draft_recipe(draft, res.recipe_name, keywords, copies,
+                          lambda kind, name: writes.objects[item_key(kind, name)].name)
     try:
-        await client.update_recipe(plan.recipe_id, recipe_payload(draft, res.recipe_name, keywords, steps))
+        await client.update_recipe(plan.recipe_id, recipe.update_payload())
     except TandoorError as e:
         raise SaveError(f"Speichern in Tandoor fehlgeschlagen: {e}. Das Rezept kann unvollständig sein. Der alte Stand "
                         f"liegt in Snapshot {snapshot_id}; restore_recipe holt ihn zurück.{writes.note()}") from None
-    return _result(plan.recipe_id, public_url, steps, foods, res, writes, snapshot_id)
+    return _result(plan.recipe_id, public_url, recipe, foods, res, writes, snapshot_id)

@@ -1,7 +1,7 @@
-"""What an update would change: the recipe as Tandoor has it (GET JSON) against the payload about to be PATCHed.
+"""What an update would change: the recipe as Tandoor has it against the one about to be saved.
 
-Both sides are first reduced to one comparable form, so Tandoor's nulls, float amounts and ids do not count as
-changes. The result is compact on purpose: Claude relays it to the user before asking for consent.
+Both sides are first reduced to one comparable form, so spelling and white space that make no difference do not
+count as changes. The result is compact on purpose: Claude relays it to the user before asking for consent.
 """
 
 import difflib
@@ -9,8 +9,8 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
-from tandoor_mcp.expand import parse_link_line
-from tandoor_mcp.normalize import format_factor, normalize, parse_amount
+from tandoor_mcp.normalize import format_factor, normalize
+from tandoor_mcp.recipe import Ingredient, Recipe, Step
 
 MAX_INSTRUCTION_LINES = 6
 
@@ -65,17 +65,15 @@ def _numbered(keys: list[tuple]) -> list[tuple]:
     return out
 
 
-def _ingredients(raw: list[dict]) -> tuple[_Ingredient, ...]:
+def _ingredients(ingredients: tuple[Ingredient, ...]) -> tuple[_Ingredient, ...]:
     items = []
-    for ing in sorted(raw, key=lambda i: i.get("order", 0)):
-        note = (ing.get("note") or "").strip()
-        if ing.get("is_header"):
+    for ing in ingredients:
+        note = (ing.note or "").strip()
+        if ing.is_header:
             items.append((("header", normalize(note)), note, None, "", ""))
-            continue
-        food = ing["food"]["name"] if ing.get("food") else ""
-        amount = None if ing.get("no_amount") else parse_amount(str(ing.get("amount") or 0))
-        unit = ing["unit"]["name"] if ing.get("unit") else ""
-        items.append((("food", normalize(food)), food, amount, unit, note))
+        else:
+            food = ing.food or ""
+            items.append((("food", normalize(food)), food, ing.amount, ing.unit or "", note))
     keys = _numbered([i[0] for i in items])
     return tuple(_Ingredient(k, *rest) for k, (_, *rest) in zip(keys, items))
 
@@ -84,19 +82,16 @@ def _lines(text: str) -> tuple[str, ...]:
     return tuple(line.rstrip() for line in text.replace("\r\n", "\n").strip().split("\n")) if text.strip() else ()
 
 
-def _steps(recipe: dict) -> list[_Step]:
-    raw = sorted(recipe.get("steps") or [], key=lambda s: s.get("order", 0))
+def _steps(steps: tuple[Step, ...]) -> list[_Step]:
     parts = []
-    for index, step in enumerate(raw):
-        name = step.get("name") or ""
-        lines = _lines(step.get("instruction") or "")
-        link = parse_link_line(step.get("instruction") or "")
-        if link is not None:
+    for index, step in enumerate(steps):
+        lines = _lines(step.instruction)
+        if (link := step.link) is not None:
             key, base_id, factor, lines = ("base", link.recipe_id), link.recipe_id, link.factor, lines[1:]
         else:
-            key, base_id, factor = (("name", normalize(name)) if name else ("pos", index)), None, None
-        parts.append((key, name or f"Schritt {index + 1}", name, base_id, factor, step.get("time") or 0, lines,
-                      _ingredients(step.get("ingredients") or [])))
+            key, base_id, factor = (("name", normalize(step.name)) if step.name else ("pos", index)), None, None
+        parts.append((key, step.name or f"Schritt {index + 1}", step.name, base_id, factor, step.time, lines,
+                      _ingredients(step.ingredients)))
     keys = _numbered([p[0] for p in parts])
     return [_Step(k, *rest) for k, (_, *rest) in zip(keys, parts)]
 
@@ -143,22 +138,22 @@ def _step_entry(old: _Step, new: _Step) -> dict | None:
     return {"step": new.label, "status": status, **entry}
 
 
-def _keyword_changes(old: dict, new: dict) -> dict | None:
-    before = {normalize(k["name"]): k["name"] for k in old.get("keywords") or []}
-    after = {normalize(k["name"]): k["name"] for k in new.get("keywords") or []}
+def _keyword_changes(old: Recipe, new: Recipe) -> dict | None:
+    before = {normalize(k): k for k in old.keywords}
+    after = {normalize(k): k for k in new.keywords}
     added = [name for key, name in after.items() if key not in before]
     removed = [name for key, name in before.items() if key not in after]
     return {"added": added, "removed": removed} if added or removed else None
 
 
-def _recipe_changes(old: dict, new: dict) -> dict:
+def _recipe_changes(old: Recipe, new: Recipe) -> dict:
     out: dict = {}
-    for field, empty in (("name", ""), ("servings", 0), ("working_time", 0), ("waiting_time", 0)):
-        before, after = old.get(field) or empty, new.get(field) or empty
+    for field in ("name", "servings", "working_time", "waiting_time"):
+        before, after = getattr(old, field), getattr(new, field)
         if before != after:
             out[field] = [before, after]
     for field in ("description", "servings_text"):
-        if _lines(old.get(field) or "") != _lines(new.get(field) or ""):
+        if _lines(getattr(old, field)) != _lines(getattr(new, field)):
             out[field] = "geändert"
     if keywords := _keyword_changes(old, new):
         out["keywords"] = keywords
@@ -191,8 +186,8 @@ def _pair_unnamed(old: list[_Step], new: list[_Step]) -> tuple[list[_Step], list
     return old, new
 
 
-def diff_recipe(current: dict, new: dict) -> dict:
-    old_steps, new_steps = _pair_unnamed(_steps(current), _steps(new))
+def diff_recipe(current: Recipe, new: Recipe) -> dict:
+    old_steps, new_steps = _pair_unnamed(_steps(current.steps), _steps(new.steps))
     old_by_key = {s.key: s for s in old_steps}
     new_keys = {s.key for s in new_steps}
     entries, unchanged = [], 0

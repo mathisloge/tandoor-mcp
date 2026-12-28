@@ -158,10 +158,10 @@ async def _save_plan(client, plan, store=None):
 async def _update(client, recipe_id: int, store, edit=lambda draft: draft):
     """get_recipe → edit the draft → plan with recipe_id; returns the plan (not saved)."""
     from tandoor_mcp.draft import Draft
-    from tandoor_mcp.editable import editable_recipe
     from tandoor_mcp.planner import build_plan
+    from tandoor_mcp.recipe import editable_draft, parse_recipe
 
-    draft, _ = await editable_recipe(await client.recipe(recipe_id), client)
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(recipe_id)), client)
     return await build_plan(Draft(**edit(draft)), client, recipe_id=recipe_id)
 
 
@@ -243,8 +243,8 @@ async def test_update_combination_refreshes_copy_and_shopping_stays_exact(client
 async def test_restore_roundtrip(client, tmp_path):
     from tandoor_mcp.diff import diff_recipe, is_empty
     from tandoor_mcp.draft import Draft
-    from tandoor_mcp.editable import recipe_to_draft
     from tandoor_mcp.planner import build_plan
+    from tandoor_mcp.recipe import parse_recipe
     from tandoor_mcp.snapshots import SnapshotStore
 
     store = SnapshotStore(tmp_path)
@@ -260,12 +260,13 @@ async def test_restore_roundtrip(client, tmp_path):
 
     updated = await _save_plan(client, await _update(client, recipe_id, store, bigger), store)
     snapshot = store.load(recipe_id, updated.snapshot_id)
-    draft, _ = recipe_to_draft(snapshot["recipe"], {}, literal=True)
+    draft = parse_recipe(snapshot["recipe"]).literal_draft()
     plan = await build_plan(Draft(**draft), client, recipe_id=recipe_id, kind="restore")
     restored = await _save_plan(client, plan, store)
     after = await client.recipe(recipe_id)
     assert restored.recipe_id == recipe_id and after["servings"] == 2
-    assert is_empty(diff_recipe(after, before)), diff_recipe(after, before)
+    changes = diff_recipe(parse_recipe(after), parse_recipe(before))
+    assert is_empty(changes), changes
     assert len(store.history(recipe_id)) == 2
 
 

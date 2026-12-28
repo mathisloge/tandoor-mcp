@@ -5,13 +5,12 @@ import copy
 import pytest
 
 from fake_client import FakeClient
+from recipe_fixtures import BOLOGNESE, LASAGNE
 from tandoor_mcp.draft import Draft
-from tandoor_mcp.editable import editable_recipe, recipe_to_draft
 from tandoor_mcp.planner import build_plan
+from tandoor_mcp.recipe import editable_draft, parse_recipe
 from tandoor_mcp.saver import SaveError, save_plan
 from tandoor_mcp.snapshots import SnapshotStore
-from test_editable import LASAGNE
-from test_planner import BOLOGNESE
 
 URL = "https://cook.example.com"
 
@@ -31,7 +30,7 @@ def store(tmp_path) -> SnapshotStore:
 
 
 async def _plan(client, recipe_id=40, **changes):
-    draft, _ = await editable_recipe(await client.recipe(recipe_id), client)
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(recipe_id)), client)
     return await build_plan(Draft(**{**draft, **changes}), client, recipe_id=recipe_id)
 
 
@@ -129,7 +128,7 @@ async def test_update_without_snapshot_store_is_a_wiring_error(client):
 
 async def _restore(client, store, snapshot_id):
     snapshot = store.load(40, snapshot_id)
-    draft, _ = recipe_to_draft(snapshot["recipe"], {}, literal=True)
+    draft = parse_recipe(snapshot["recipe"]).literal_draft()
     return await build_plan(Draft(**draft), client, recipe_id=40, kind="restore")
 
 

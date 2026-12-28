@@ -1,12 +1,12 @@
 import pytest
 
 from fake_client import FakeClient
+from recipe_fixtures import BOLOGNESE
 from tandoor_mcp.draft import Draft
 from tandoor_mcp.planner import build_plan
 from tandoor_mcp.matching import Named
 from tandoor_mcp.saver import Abort, Create, Rename, SaveError, Use, save_plan
 from tandoor_mcp.tandoor import TandoorError
-from test_planner import BOLOGNESE
 
 URL = "https://cook.example.com"
 

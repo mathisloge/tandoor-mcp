@@ -5,9 +5,9 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 from fake_client import FakeClient
+from recipe_fixtures import BOLOGNESE
 from tandoor_mcp.server import Settings, create_app
 from tandoor_mcp.snapshots import SnapshotStore
-from test_planner import BOLOGNESE
 
 URL = "https://cook.example.com"
 TOOLS = {"list_base_recipes", "get_recipe", "search_foods", "search_units", "plan_recipe", "save_recipe", "list_keywords",

@@ -1,17 +1,14 @@
+import copy
+
 import pytest
 
 from fake_client import FakeClient
+from recipe_fixtures import BOLOGNESE, LASAGNE
 from tandoor_mcp.draft import Draft
 from tandoor_mcp.matching import Named
 from tandoor_mcp.planner import PlanStore, build_plan
+from tandoor_mcp.recipe import editable_draft, parse_recipe
 from tandoor_mcp.tandoor import TandoorError
-
-BOLOGNESE = {
-    "id": 12, "name": "Bolognese", "servings": 4,
-    "steps": [{"name": "", "instruction": "Anbraten.", "time": 30, "order": 0, "step_recipe": None,
-               "ingredients": [{"food": {"id": 1, "name": "Hackfleisch"}, "unit": {"id": 2, "name": "g"},
-                                "amount": 500, "note": "", "order": 0, "is_header": False, "no_amount": False}]}],
-}
 
 
 def _draft(steps, **kw) -> Draft:
@@ -62,7 +59,7 @@ async def test_base_ref_by_id_ok(client):
     plan = await build_plan(_draft([{"base_recipe": {"id": 12}, "factor": 2}]), client)
     item = next(i for i in plan.items if i.kind == "base_recipe")
     assert item.status == "sure" and item.key == "base:0" and item.match == Named(12, "Bolognese")
-    assert plan.base_recipes[0]["id"] == 12
+    assert plan.base_recipes[0].id == 12
 
 
 async def test_base_ref_by_name_resolves(client):
@@ -163,14 +160,11 @@ async def test_new_unit_is_unsure_without_candidates(client):
 # --- update and restore plans ----------------------------------------------------------------------------------
 
 def _lasagne(client):
-    from test_editable import LASAGNE
-    import copy
     return client.add_recipe(copy.deepcopy(LASAGNE), base=False)
 
 
 async def _update_plan(client, recipe_id, **changes):
-    from tandoor_mcp.editable import editable_recipe
-    draft, _ = await editable_recipe(await client.recipe(recipe_id), client)
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(recipe_id)), client)
     return await build_plan(Draft(**{**draft, **changes}), client, recipe_id=recipe_id)
 
 
@@ -178,7 +172,7 @@ async def test_update_plan_ignores_own_name(client):
     _lasagne(client)
     plan = await _update_plan(client, 40)
     assert "recipe_name" not in {i.key for i in plan.items}
-    assert plan.kind == "update" and plan.recipe_id == 40 and plan.target["updated_at"]
+    assert plan.kind == "update" and plan.recipe_id == 40 and plan.target.updated_at
 
 
 async def test_update_plan_flags_name_of_other_recipe(client):
@@ -244,9 +238,8 @@ async def test_unknown_recipe_id_raises_not_found(client):
 
 
 async def test_restore_plan_from_literal_draft_recreates_deleted_food(client):
-    from tandoor_mcp.editable import recipe_to_draft
     recipe = _lasagne(client)
-    draft, _ = recipe_to_draft(recipe, {}, literal=True)
+    draft = parse_recipe(recipe).literal_draft()
     client.remove_food("Hackfleisch")
     plan = await build_plan(Draft(**draft), client, recipe_id=40, kind="restore")
     assert plan.kind == "restore"

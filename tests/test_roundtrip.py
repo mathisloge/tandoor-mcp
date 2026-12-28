@@ -3,12 +3,11 @@
 import copy
 
 from fake_client import FakeClient
+from recipe_fixtures import BOLOGNESE, LASAGNE
 from tandoor_mcp.diff import is_empty
 from tandoor_mcp.draft import Draft
-from tandoor_mcp.editable import editable_recipe
 from tandoor_mcp.planner import build_plan
-from test_editable import LASAGNE
-from test_planner import BOLOGNESE
+from tandoor_mcp.recipe import editable_draft, parse_recipe
 
 
 def _client(*recipes) -> FakeClient:
@@ -20,7 +19,7 @@ def _client(*recipes) -> FakeClient:
 
 
 async def _roundtrip(client, recipe_id):
-    draft, warnings = await editable_recipe(await client.recipe(recipe_id), client)
+    draft, warnings = await editable_draft(parse_recipe(await client.recipe(recipe_id)), client)
     plan = await build_plan(Draft(**draft), client, recipe_id=recipe_id)
     return plan, warnings
 
