@@ -10,7 +10,7 @@ A [claude.ai](https://claude.ai) connector (remote MCP server) that plans recipe
 - **Careful edits.** Changing a recipe touches only what the plan showed. Attached files, hidden ingredient tables and
   whatever else you set up in Tandoor stay.
 - **Undo.** Every change to an existing recipe first saves its old state. `recipe_history` lists these states and
-  `restore_recipe` brings one back. Nothing is ever deleted.
+  `restore_recipe` brings one back, attached files and display settings included. Nothing is ever deleted.
 
 I built this for my own kitchen, and it stays that way: the tool descriptions and messages are in **German**, base
 recipes are the ones with the keyword `Grundrezept`, and login is GitHub only, for a single account. If that suits

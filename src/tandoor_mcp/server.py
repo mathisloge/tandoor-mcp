@@ -3,6 +3,7 @@
 import os
 import sys
 from pathlib import Path
+from typing import Awaitable
 from urllib.parse import urlsplit
 from dataclasses import dataclass, fields
 
@@ -13,7 +14,7 @@ from fastmcp.server.auth import AuthProvider
 from tandoor_mcp.auth import AllowedUserMiddleware, build_auth
 from tandoor_mcp.draft import Draft
 from tandoor_mcp.matching import Decision, Named
-from tandoor_mcp.planner import PlanKind, PlanStore, build_plan
+from tandoor_mcp.planner import Plan, PlanStore, build_plan, build_restore
 from tandoor_mcp.recipe import NotEditable, editable_draft, parse_recipe
 from tandoor_mcp.saver import SaveError, save_plan
 from tandoor_mcp.snapshots import SnapshotStore
@@ -29,7 +30,8 @@ Bolognese, Béchamel) oder Kombinationen, die Grundrezepte mit einem Faktor einb
 4. save_recipe mit plan_id und den Entscheidungen; den Link und alle „warnings“ an den Nutzer geben.
 Neue Grundrezepte zuerst speichern, dann die Kombination mit deren id.
 Ändern: get_recipe, nur den draft anpassen, plan_recipe mit recipe_id; „changes“ knapp zeigen, erst nach Zustimmung
-save_recipe. Rückgängig: recipe_history, restore_recipe, Diff zeigen, nach Zustimmung save_recipe.
+save_recipe. Rückgängig: recipe_history, restore_recipe, „changes“ und „warnings“ zeigen, „unsure“ klären (auch hier
+möglich), nach Zustimmung save_recipe.
 Schlagwörter: mit list_keywords die vorhandenen holen und 2–4 passende in deren Schreibweise vorschlagen (Gang,
 Küche, Eigenschaft wie gesund oder Comfort-Food). Neue nur, wenn nichts passt; „new_keywords“ im Plan nennen.
 """
@@ -71,9 +73,9 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
     plans = PlanStore()
     snapshots = snapshots or SnapshotStore(Path("/data/snapshots"))
 
-    async def plan_and_keep(draft: Draft, recipe_id: int | None, kind: PlanKind | None = None) -> dict:
+    async def keep(planning: Awaitable[Plan]) -> dict:
         try:
-            plan = await build_plan(draft, client, recipe_id, kind)
+            plan = await planning
         except TandoorError as e:
             raise ToolError(str(e)) from None
         plans.put(plan)
@@ -152,7 +154,7 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
         "keywords"?, "is_base_recipe"?, "steps": [ {"name"?, "instruction"?, "time"?, "ingredients": [{"food",
         "amount"?, "unit"?, "note"?, "plural"?, "is_header"?}]} | {"base_recipe": {"id"} | {"name"}, "factor"?,
         "name"?} ]}. Mengen als Zahl oder „0,5“/„1/2“; Zeiten in Minuten."""
-        return await plan_and_keep(draft, recipe_id)
+        return await keep(build_plan(draft, client, recipe_id))
 
     @app.tool
     async def save_recipe(plan_id: str, decisions: dict[str, Decision]) -> dict:
@@ -185,8 +187,12 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
     @app.tool
     async def restore_recipe(recipe_id: int, snapshot_id: str) -> dict:
         """Einen Stand aus recipe_history zurückholen. Schreibt NICHTS: liefert einen Plan wie plan_recipe (mit
-        changes). Erst nach Zustimmung des Nutzers save_recipe(plan_id, {}) aufrufen; dabei wird der aktuelle
-        Stand vorher selbst gesichert."""
+        changes). Zurück kommen Name, Texte, Zeiten, Portionen, Schlagwörter und alle Schritte mit Zutaten, Dateianhang
+        (in changes: file) und Anzeige-Einstellungen (show_ingredients_table: Zutatentabelle, show_as_header:
+        Überschrift); Freigaben, Nährwerte, Bild u. Ä. bleiben, wie sie sind. Was sich nicht zurückholen lässt, steht
+        unter warnings. Unter unsure können Punkte stehen, etwa wenn ein Lebensmittel inzwischen anders
+        heißt: wie bei plan_recipe mit dem Nutzer klären. Erst nach Zustimmung des Nutzers save_recipe mit plan_id und
+        den Entscheidungen aufrufen ({} ohne unsichere Punkte); dabei wird der aktuelle Stand vorher selbst gesichert."""
         try:
             snapshot = snapshots.load(recipe_id, snapshot_id)
         except KeyError as e:
@@ -194,10 +200,9 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
         except (OSError, ValueError) as e:  # ValueError: the file is not valid JSON
             raise ToolError(f"Snapshot {snapshot_id} ist nicht lesbar: {e}") from None
         try:
-            draft = Draft(**parse_recipe(snapshot["recipe"]).literal_draft())
+            return await keep(build_restore(parse_recipe(snapshot["recipe"]), client, recipe_id))
         except (KeyError, TypeError, ValueError) as e:  # ValueError covers NotEditable and pydantic's ValidationError
             raise ToolError(f"Snapshot {snapshot_id} lässt sich nicht wiederherstellen: {e}") from None
-        return await plan_and_keep(draft, recipe_id, "restore")
 
     return app
 

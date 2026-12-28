@@ -243,8 +243,7 @@ async def test_update_combination_refreshes_copy_and_shopping_stays_exact(client
 
 
 async def test_restore_roundtrip(client, tmp_path):
-    from tandoor_mcp.draft import Draft
-    from tandoor_mcp.planner import build_plan
+    from tandoor_mcp.planner import build_restore
     from tandoor_mcp.recipe import parse_recipe
     from tandoor_mcp.snapshots import SnapshotStore
 
@@ -261,8 +260,7 @@ async def test_restore_roundtrip(client, tmp_path):
 
     updated = await _save_plan(client, await _update(client, recipe_id, store, bigger), store)
     snapshot = store.load(recipe_id, updated.snapshot_id)
-    draft = parse_recipe(snapshot["recipe"]).literal_draft()
-    plan = await build_plan(Draft(**draft), client, recipe_id=recipe_id, kind="restore")
+    plan = await build_restore(parse_recipe(snapshot["recipe"]), client, recipe_id)
     restored = await _save_plan(client, plan, store)
     after = await client.recipe(recipe_id)
     assert restored.recipe_id == recipe_id and after["servings"] == 2
@@ -423,3 +421,45 @@ async def test_row_tandoor_drops_is_reported(client, tmp_path, monkeypatch):
     monkeypatch.setattr(client, "update_recipe", with_an_unknown_row)
     result = await _save_plan(client, plan, store)
     assert len(result.warnings) == 1 and "Teig" in result.warnings[0] and result.snapshot_id in result.warnings[0]
+
+
+@pytest.mark.parametrize("since", ["edited", "rows replaced"])
+async def test_restore_brings_back_unmanaged_fields(client, tmp_path, since):
+    from tandoor_mcp.planner import build_restore
+    from tandoor_mcp.recipe import parse_recipe
+    from tandoor_mcp.snapshots import SnapshotStore
+
+    before, store = await _set_up(client, uuid.uuid4().hex[:6]), SnapshotStore(tmp_path)
+    if since == "edited":  # the step with the file is gone, the last one shorter
+        plan = await _update(client, before["id"], store, lambda draft: {**draft, "servings": 3, "steps": [
+            {**draft["steps"][2], "ingredients": []}, draft["steps"][0]]})
+        assert [w for w in plan.warnings if "Skizze" in w and "Teig" in w]
+        snapshot_id = (await _save_plan(client, plan, store)).snapshot_id
+    else:  # as version 1.0.0 did: no ids, and the unmanaged fields lost
+        snapshot_id = store.write(before, "update", "p", "Portionen")
+        fields = ("name", "instruction", "time", "order")
+        await client.update_recipe(before["id"], {"steps": [{**{f: st[f] for f in fields}, "ingredients": [
+            {f: i[f] for f in ("food", "unit", "amount", "note", "order", "is_header", "no_amount")}
+            for i in st["ingredients"]]} for st in before["steps"]]})
+    plan = await build_restore(parse_recipe(store.load(before["id"], snapshot_id)["recipe"]), client, before["id"])
+    assert len(plan.warnings) == (since == "rows replaced")  # the import text of ingredients that are still there
+    assert (await _save_plan(client, plan, store)).warnings == []
+    after = await client.recipe(before["id"])
+
+    def content(recipe: dict) -> list[dict]:
+        # conversions repeat the amount unrounded; a snapshot holds it as shown, with 4 decimals.
+        ignored = {"id", "conversions"} | ({"original_text"} if since == "rows replaced" else set())
+        return [{**{k: v for k, v in st.items() if k != "id"}, "ingredients": [
+            {k: v for k, v in i.items() if k not in ignored} for i in st["ingredients"]]} for st in recipe["steps"]]
+
+    assert content(after) == content(before) and after["servings"] == before["servings"]
+
+
+async def test_file_by_id(client):
+    from tandoor_mcp.tandoor import TandoorNotFound
+
+    file = await client._request("POST", "/api/user-file/", data={"name": "Testdatei"},
+                                 files={"file": ("a.pdf", b"%PDF-1.4 test", "application/pdf")})
+    assert (await client.file(file["id"]))["name"] == "Testdatei"
+    with pytest.raises(TandoorNotFound):
+        await client.file(999_999_999)

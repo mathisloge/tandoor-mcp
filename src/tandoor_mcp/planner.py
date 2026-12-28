@@ -7,7 +7,7 @@ also carry the diff against the recipe as Tandoor has it now.
 import asyncio
 import secrets
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Literal
 
 from tandoor_mcp.diff import diff_recipe, is_empty, removed_steps
@@ -15,8 +15,8 @@ from tandoor_mcp.draft import BASE_KEYWORD, BaseRecipeStepIn, Draft
 from tandoor_mcp.matching import DraftMatches, KeywordMatches, Named, PlanItem, Stored, match_keywords
 from tandoor_mcp.normalize import normalize
 from tandoor_mcp.pairing import Pairs, keep_rows, pair_steps
-from tandoor_mcp.recipe import (NotCopyable, NotEditable, Recipe, Step, copy_step, draft_recipe, keyword_names,
-                                 parse_recipe)
+from tandoor_mcp.recipe import (Lookup, NotCopyable, NotEditable, Recipe, Step, copy_step, draft_recipe,
+                                 keyword_names, parse_recipe)
 from tandoor_mcp.tandoor import TandoorClient, TandoorNotFound
 
 PLAN_TTL = 3600
@@ -37,9 +37,15 @@ class Plan:
     kind: PlanKind = "create"
     recipe_id: int | None = None
     target: Recipe | None = None  # the recipe to update, as it was in Tandoor at plan time
+    snapshot: Recipe | None = None  # what a restore brings back; the draft lacks its unmanaged fields
     pairs: Pairs = field(default_factory=dict)  # which steps of the draft are which of the target
     changes: dict | None = None
     warnings: list[str] = field(default_factory=list)
+
+    def recipe(self, name: str, keywords: list[Named], copies: dict[int, Step], lookup: Lookup) -> Recipe:
+        """The recipe to save. Arguments as for draft_recipe."""
+        recipe = draft_recipe(self.draft, name, keywords, copies, lookup)
+        return recipe if self.snapshot is None else self.snapshot.restored(recipe)
 
     def summary(self) -> dict:
         groups = {"sure": "sure", "unsure": "unsure", "new": "new", "error": "errors"}
@@ -92,7 +98,7 @@ async def _check_target(plan: Plan, copies: dict[int, Step], client: TandoorClie
 
     # With a base reference in error there is nothing sensible to diff.
     if all(i in copies for i, s in enumerate(draft.steps) if isinstance(s, BaseRecipeStepIn)):
-        new = draft_recipe(draft, draft.name, plan.keywords.keywords, copies, plan.matches.planned)
+        new = plan.recipe(draft.name, plan.keywords.keywords, copies, plan.matches.planned)
         try:
             plan.pairs = pair_steps(target, new)
             new = keep_rows(target, new, plan.pairs)
@@ -104,13 +110,43 @@ async def _check_target(plan: Plan, copies: dict[int, Step], client: TandoorClie
                 plan.warnings.append(NO_CHANGES)
             plan.warnings += [f"„{label}“ wird entfernt; der Dateianhang „{step.file['name']}“ geht dabei verloren."
                               for label, step in removed_steps(target, new) if step.file]
+            if plan.snapshot and (lost := _lost_texts(plan.snapshot, new)):
+                plan.warnings.append(f"Der Importtext von {lost} Zutat{'en' if lost > 1 else ''} "
+                                     f"(original_text) lässt sich nicht zurückholen.")
     if problems:
         plan.items.append(PlanItem("recipe", "recipe", target.name, "error", message="; ".join(problems)))
 
 
+def _lost_texts(snapshot: Recipe, new: Recipe) -> int:
+    """Tandoor takes original_text for new ingredients only, so one that is still there keeps what it has."""
+    return sum(bool(was.original_text) and was.original_text != ing.original_text
+               for before, step in zip(snapshot.steps, new.steps)
+               for was, ing in zip(before.ingredients, step.ingredients))
+
+
+async def build_restore(snapshot: Recipe, client: TandoorClient, recipe_id: int) -> Plan:
+    """Bring a recipe back to a snapshot. NotEditable if the snapshot has no draft form."""
+    draft = Draft(**snapshot.literal_draft())
+    steps, warnings = [], []
+    for step in snapshot.steps:
+        if step.file:
+            try:
+                file = await client.file(step.file["id"])
+                step = replace(step, unmanaged={**step.unmanaged, "file": {"id": file["id"], "name": file["name"]}})
+            except TandoorNotFound:
+                warnings.append(f"Der Dateianhang „{step.file['name']}“ von „{step.name or 'Schritt ohne Namen'}“ ist in "
+                                f"Tandoor gelöscht und lässt sich nicht zurückholen.")
+                step = replace(step, unmanaged={k: v for k, v in step.unmanaged.items() if k != "file"})
+        steps.append(step)
+    plan = await build_plan(draft, client, recipe_id, replace(snapshot, steps=tuple(steps)))
+    plan.warnings += warnings
+    return plan
+
+
 async def build_plan(draft: Draft, client: TandoorClient, recipe_id: int | None = None,
-                     kind: PlanKind | None = None) -> Plan:
-    """recipe_id given: an update (or, with kind="restore", a restore) of that recipe. TandoorNotFound propagates."""
+                     snapshot: Recipe | None = None) -> Plan:
+    """recipe_id given: an update of that recipe, or a restore if build_restore gives a snapshot. TandoorNotFound
+    propagates."""
     target = None
     if recipe_id is not None:
         try:
@@ -152,9 +188,9 @@ async def build_plan(draft: Draft, client: TandoorClient, recipe_id: int | None 
             items.append(PlanItem(key, "base_recipe", text, "sure", Named(base.id, base.name)))
             base_recipes[index] = base
 
+    kind = "create" if recipe_id is None else "update" if snapshot is None else "restore"
     plan = Plan(secrets.token_urlsafe(8), draft, matches, keywords, time.time(), items + matches.items, base_recipes,
-                kind=kind or ("create" if recipe_id is None else "update"), recipe_id=recipe_id, target=target,
-                warnings=list(keywords.warnings))
+                kind=kind, recipe_id=recipe_id, target=target, snapshot=snapshot, warnings=list(keywords.warnings))
     if target is not None:
         await _check_target(plan, copies, client)
     return plan

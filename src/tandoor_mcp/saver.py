@@ -8,7 +8,7 @@ from tandoor_mcp.draft import BaseRecipeStepIn
 from tandoor_mcp.matching import Abort, Decision, MatchError, Named, Rename, Resolution, Stored
 from tandoor_mcp.pairing import keep_rows
 from tandoor_mcp.planner import Plan
-from tandoor_mcp.recipe import NotCopyable, Recipe, Step, copy_step, draft_recipe, parse_recipe
+from tandoor_mcp.recipe import NotCopyable, Recipe, Step, copy_step, parse_recipe
 from tandoor_mcp.snapshots import SnapshotStore
 from tandoor_mcp.tandoor import TandoorClient, TandoorError, TandoorNotFound
 
@@ -110,7 +110,7 @@ async def _create(plan: Plan, name: str, resolved: Resolution, keywords: list[Na
     copies = await _fresh_copies(plan, resolved, client)
     try:
         await resolved.create(client)
-        recipe = draft_recipe(plan.draft, name, keywords, copies, resolved.get)
+        recipe = plan.recipe(name, keywords, copies, resolved.get)
         return parse_recipe(await client.create_recipe(recipe.create_payload())).id
     except TandoorError as e:
         note = _created_note(resolved)
@@ -157,7 +157,7 @@ async def _update(plan: Plan, name: str, resolved: Resolution, keywords: list[Na
     copies = await _fresh_copies(plan, resolved, client)
 
     def new() -> Recipe:
-        return keep_rows(current, draft_recipe(plan.draft, name, keywords, copies, resolved.get), plan.pairs)
+        return keep_rows(current, plan.recipe(name, keywords, copies, resolved.get), plan.pairs)
 
     changes = diff_recipe(current, new())
     if is_empty(changes):

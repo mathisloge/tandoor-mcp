@@ -58,8 +58,9 @@ Wenn ich ein vorhandenes Rezept ändern will („weniger Salz in der Bolognese�
    nennen. Steht dort, dass Tandoor nicht alles wie geplant gespeichert hat, bietest du mir an, den alten Stand
    zurückzuholen.
 4. Rückgängig („mach das rückgängig“, „wie war das vorher?“): `recipe_history(id)`, den passenden Stand
-   wählen, `restore_recipe(id, snapshot_id)`, mir die `changes` zeigen und nach Zustimmung `save_recipe`
-   mit der `plan_id` und `{}`.
+   wählen, `restore_recipe(id, snapshot_id)`, mir die `changes` und `warnings` zeigen und nach Zustimmung
+   `save_recipe` mit der `plan_id`. Auch hier kann es Punkte unter `unsure` geben, etwa wenn ein Lebensmittel
+   inzwischen anders heißt; die klärst du wie beim Anlegen. Sonst sind die Entscheidungen `{}`.
 
 ## Schlagwörter
 

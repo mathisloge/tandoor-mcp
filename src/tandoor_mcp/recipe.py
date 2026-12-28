@@ -224,6 +224,17 @@ class Recipe:
         needs. Raises NotEditable."""
         return self._draft({})[0]
 
+    def restored(self, named: "Recipe") -> "Recipe":
+        """This snapshot as a recipe to save: all of it, also what drafts do not carry, but none of its ids, since
+        those rows may no longer be the recipe's. `named`: the recipe of its literal_draft, for the name, foods, units
+        and keywords as they are to be saved."""
+        steps = tuple(
+            replace(step, id=None, ingredients=tuple(
+                replace(ing, id=None, food=now.food, unit=now.unit)
+                for ing, now in zip(step.ingredients, named_step.ingredients, strict=True)))
+            for step, named_step in zip(self.steps, named.steps, strict=True))
+        return replace(self, id=None, updated_at=None, name=named.name, keywords=named.keywords, steps=steps)
+
     def create_payload(self) -> dict:
         return {**self._payload({}), "internal": True}
 

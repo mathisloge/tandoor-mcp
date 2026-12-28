@@ -108,6 +108,10 @@ class TandoorClient:
     async def recipe(self, recipe_id: int) -> dict:
         return await self._request("GET", f"/api/recipe/{recipe_id}/")
 
+    async def file(self, file_id: int) -> dict:
+        """A file that steps can have attached. TandoorNotFound if it was deleted."""
+        return await self._request("GET", f"/api/user-file/{file_id}/")
+
     async def all_recipes(self) -> list[dict]:
         """Every recipe in full. The list endpoint carries no steps, so each one is fetched on its own."""
         limit = asyncio.Semaphore(_CONCURRENT_GETS)

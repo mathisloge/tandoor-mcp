@@ -81,6 +81,9 @@ def _step_entry(label: str, old: Step, new: Step) -> dict | None:
         entry["ingredients"] = ingredients
     if old.body != new.body:
         entry["instruction"] = _instruction_lines(old.body, new.body)
+    for field, value in new.unmanaged.items():  # only a restore changes them
+        if (before := old.unmanaged.get(field)) != value:
+            entry[field] = [before and before["name"], value and value["name"]] if field == "file" else [before, value]
     if not entry:
         return None
     status = "refreshed" if new.link and "factor" not in entry else "changed"

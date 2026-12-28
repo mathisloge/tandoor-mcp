@@ -8,7 +8,7 @@ from fake_client import FakeClient
 from recipe_fixtures import BOLOGNESE, LASAGNE
 from tandoor_mcp.draft import Draft
 from tandoor_mcp.matching import Use
-from tandoor_mcp.planner import build_plan
+from tandoor_mcp.planner import NO_CHANGES, build_plan, build_restore
 from tandoor_mcp.recipe import editable_draft, parse_recipe
 from tandoor_mcp.saver import SaveError, save_plan
 from tandoor_mcp.snapshots import SnapshotStore
@@ -128,9 +128,7 @@ async def test_update_without_snapshot_store_is_a_wiring_error(client):
 
 
 async def _restore(client, store, snapshot_id):
-    snapshot = store.load(40, snapshot_id)
-    draft = parse_recipe(snapshot["recipe"]).literal_draft()
-    return await build_plan(Draft(**draft), client, recipe_id=40, kind="restore")
+    return await build_restore(parse_recipe(store.load(40, snapshot_id)["recipe"]), client, 40)
 
 
 async def test_restore_writes_snapshot_literally(client, store):
@@ -329,3 +327,116 @@ async def test_decision_does_not_change_which_step_is_which(client, store):
     result = await save_plan(plan, decisions, client, URL, store)
     [after] = (await client.recipe(40))["steps"]
     assert after["id"] == 950 and after["file"]["name"] == "skizze.pdf" and result.warnings == []
+
+
+# --- restoring what drafts do not carry --------------------------------------------------------------------------
+
+async def _saved(client, store, **changes) -> str:
+    """Update the recipe; returns the id of the snapshot of its state before."""
+    return (await save_plan(await _plan(client, **changes), {}, client, URL, store)).snapshot_id
+
+
+def _without_ids(steps: list[dict]) -> list[dict]:
+    """And with an empty value for null, which the connector does not tell apart."""
+    return [{**s, "id": 0, "time": s["time"] or 0, "file": s["file"] and s["file"]["id"], "ingredients": [
+        {**i, "id": 0, "note": i["note"] or ""} for i in s["ingredients"]]} for s in steps]
+
+
+async def test_restore_of_a_removed_step_brings_back_its_unmanaged_fields(client, store):
+    _layered(client)
+    before = await client.recipe(40)
+    draft, _ = await editable_draft(parse_recipe(before), client)
+    snapshot_id = await _saved(client, store, steps=draft["steps"][:1])
+    plan = await _restore(client, store, snapshot_id)
+    assert plan.changes["steps"] == [{"step": "Schichten", "status": "added"}] and plan.warnings == []
+    assert (await save_plan(plan, {}, client, URL, store)).warnings == []
+    after = await client.recipe(40)
+    assert _without_ids(after["steps"]) == _without_ids(before["steps"])
+    assert after["steps"][0] == before["steps"][0] and after["steps"][1]["id"] != before["steps"][1]["id"]
+
+
+async def test_restore_onto_existing_rows_shows_and_resets_unmanaged_fields(client, store):
+    """As after an update by version 1.0.0, which replaced the rows and lost these fields."""
+    step = _layered(client)
+    before = await client.recipe(40)
+    snapshot_id = store.write(before, "update", "p", "Portionen")
+    client.recipes[40]["steps"][1] = client._add_row("step", {}, {**step, "file": None, "show_ingredients_table": True,
+                                                                  "show_as_header": True, "ingredients": [
+        client._add_row("ingredient", {}, {**step["ingredients"][0], "original_text": None})]})
+    rows = _ids(await client.recipe(40))
+    plan = await _restore(client, store, snapshot_id)
+    assert plan.changes["steps"] == [{"step": "Schichten", "status": "changed", "show_ingredients_table": [True, False],
+                                      "show_as_header": [True, False], "file": [None, "skizze.pdf"]}]
+    [warning] = plan.warnings
+    assert "Importtext von 1 Zutat " in warning
+    assert (await save_plan(plan, {}, client, URL, store)).warnings == []
+    after = await client.recipe(40)
+    assert _ids(after) == rows and after["steps"][1]["file"]["name"] == "skizze.pdf"
+    assert after["steps"][1]["show_ingredients_table"] is False and after["steps"][1]["show_as_header"] is False
+
+
+async def test_restore_takes_a_file_away_again(client, store):
+    snapshot_id = await _saved(client, store, servings=6)
+    client.recipes[40]["steps"][1]["file"] = client.add_file("neu.pdf")
+    plan = await _restore(client, store, snapshot_id)
+    assert plan.changes["steps"] == [{"step": "Schichten", "status": "changed", "file": ["neu.pdf", None]}]
+    await save_plan(plan, {}, client, URL, store)
+    assert (await client.recipe(40))["steps"][1]["file"] is None
+
+
+async def test_restore_warns_about_a_file_that_is_gone(client, store):
+    _layered(client)
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(40)), client)
+    snapshot_id = await _saved(client, store, steps=draft["steps"][:1])
+    client.files.clear()
+    plan = await _restore(client, store, snapshot_id)
+    [warning] = plan.warnings
+    assert "„skizze.pdf“" in warning and "„Schichten“" in warning
+    assert (await save_plan(plan, {}, client, URL, store)).warnings == []
+
+
+async def test_file_deleted_after_the_restore_was_planned_is_noticed(client, store):
+    _layered(client)
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(40)), client)
+    plan = await _restore(client, store, await _saved(client, store, steps=draft["steps"][:1]))
+    client.files.clear()
+    [warning] = (await save_plan(plan, {}, client, URL, store)).warnings
+    assert "Schichten" in warning
+
+
+async def test_restore_after_a_half_written_update(client, store):
+    _layered(client)
+    before = await client.recipe(40)
+    draft, _ = await editable_draft(parse_recipe(before), client)
+    draft["steps"][1]["ingredients"].append({"food": "Mehl", "amount": 1})
+    draft["steps"][1]["name"] = "Anders"
+    plan, update = await _plan(client, steps=draft["steps"], servings=6), client.update_recipe
+
+    async def incomplete(recipe_id, payload):
+        del payload["steps"][1]["ingredients"][1]["unit"]
+        return await update(recipe_id, payload)
+
+    client.update_recipe = incomplete
+    with pytest.raises(SaveError, match="unvollständig"):
+        await save_plan(plan, {}, client, URL, store)
+    client.update_recipe = update
+    assert (await client.recipe(40))["steps"][1]["name"] == "Anders"
+    [entry] = store.history(40)
+    await save_plan(await _restore(client, store, entry["snapshot_id"]), {}, client, URL, store)
+    assert (await client.recipe(40))["steps"] == before["steps"] and client.recipes[40]["servings"] == 4
+
+
+async def test_restoring_the_current_state_changes_nothing(client, store):
+    _layered(client)
+    snapshot_id = store.write(await client.recipe(40), "update", "p", "")
+    assert (await _restore(client, store, snapshot_id)).warnings == [NO_CHANGES]
+
+
+async def test_restore_can_need_a_decision(client, store):
+    snapshot_id = await _saved(client, store, steps=[{"name": "Neu", "ingredients": [{"food": "Mehl", "amount": 1}]}])
+    client.rename("food", "Lasagneplatten", "Lasagneplatte frisch")
+    plan = await _restore(client, store, snapshot_id)
+    [unsure] = plan.summary()["unsure"]
+    await save_plan(plan, {unsure["key"]: Use(use=client.food("Lasagneplatte frisch").id)}, client, URL, store)
+    assert client.renamed == []
+    assert (await client.recipe(40))["steps"][1]["ingredients"][0]["food"]["name"] == "Lasagneplatte frisch"

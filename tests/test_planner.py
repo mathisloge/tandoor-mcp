@@ -6,7 +6,7 @@ from fake_client import FakeClient
 from recipe_fixtures import BOLOGNESE, LASAGNE
 from tandoor_mcp.draft import Draft
 from tandoor_mcp.matching import Named
-from tandoor_mcp.planner import PlanStore, build_plan
+from tandoor_mcp.planner import PlanStore, build_plan, build_restore
 from tandoor_mcp.recipe import editable_draft, parse_recipe
 from tandoor_mcp.tandoor import TandoorError
 
@@ -262,11 +262,10 @@ async def test_unknown_recipe_id_raises_not_found(client):
         await build_plan(_draft([{"ingredients": [_ing("Zwiebel", 1)]}]), client, recipe_id=999)
 
 
-async def test_restore_plan_from_literal_draft_recreates_deleted_food(client):
-    recipe = _lasagne(client)
-    draft = parse_recipe(recipe).literal_draft()
+async def test_restore_plan_recreates_deleted_food(client):
+    snapshot = parse_recipe(_lasagne(client))
     client.remove("food", "Hackfleisch")
-    plan = await build_plan(Draft(**draft), client, recipe_id=40, kind="restore")
+    plan = await build_restore(snapshot, client, 40)
     assert plan.kind == "restore"
     assert {i.key: i.status for i in plan.items}["food:hackfleisch"] == "new"
 

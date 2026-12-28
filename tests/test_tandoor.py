@@ -156,3 +156,13 @@ async def test_keyword_usage_counts_recipes_per_keyword():
 
     assert await _client(handler).keyword_usage() == [
         {"name": "vegetarisch", "recipes": 2}, {"name": "Indisch", "recipes": 1}, {"name": "Nachtisch", "recipes": 0}]
+
+
+async def test_missing_file_is_not_found():
+    def handler(request: httpx.Request) -> httpx.Response:
+        found = request.url.path == "/api/user-file/3/"
+        return httpx.Response(200, json={"id": 3, "name": "skizze.pdf"}) if found else httpx.Response(404)
+
+    assert (await _client(handler).file(3))["name"] == "skizze.pdf"
+    with pytest.raises(TandoorNotFound):
+        await _client(handler).file(4)
