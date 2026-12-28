@@ -20,7 +20,6 @@ def client() -> FakeClient:
     c = FakeClient()
     c.add_recipe(copy.deepcopy(BOLOGNESE))
     c.add_recipe(copy.deepcopy(LASAGNE), base=False)
-    c.add_food("Lasagneplatten")  # without it, the fixture's "Lasagneplatte(n)" makes it an unsure match
     return c
 
 

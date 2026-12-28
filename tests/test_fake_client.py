@@ -22,7 +22,7 @@ async def test_keyword_id_none_without_base_recipes():
     c = FakeClient(foods=[], units=[])
     assert await c.keyword_id("Grundrezept") is None
     c.add_recipe({"id": 1, "name": "Bolognese", "steps": []})
-    assert await c.keyword_id("Grundrezept") == 1
+    assert await c.keyword_id("Grundrezept") == (await c.keywords())[0].id
 
 
 async def test_create_recipe_resolves_nested_foods_like_tandoor():
@@ -69,7 +69,64 @@ async def test_fake_keyword_usage():
     c.add_recipe({"id": 1, "name": "A", "steps": [], "keywords": [{"name": "vegetarisch"}]}, base=False)
     c.add_recipe({"id": 2, "name": "B", "steps": [], "keywords": [{"name": "vegetarisch"}, {"name": "Indisch"}]},
                  base=False)
-    c.extra_keywords.append("Nachtisch")
+    c.add("keyword", "Nachtisch")
     assert await c.keyword_usage() == [{"name": "vegetarisch", "recipes": 2}, {"name": "Indisch", "recipes": 1},
                                        {"name": "Nachtisch", "recipes": 0}]
     assert {k.name for k in await c.keywords()} == {"vegetarisch", "Indisch", "Nachtisch"}
+
+
+# --- foods, units and keywords by id (tests/integration/test_tandoor_facts.py shows the real ones do the same)
+
+def _recipe(kind: str, ref: dict) -> dict:
+    ing = {"food": {"name": "Mehl"}, "unit": None, **({} if kind == "keyword" else {kind: ref})}
+    return {"name": "R", "steps": [{"ingredients": [ing]}], "keywords": [ref] if kind == "keyword" else []}
+
+
+def _used(recipe: dict, kind: str) -> list[dict]:
+    return recipe["keywords"] if kind == "keyword" else [recipe["steps"][0]["ingredients"][0][kind]]
+
+
+KINDS = pytest.mark.parametrize("kind", ["food", "unit", "keyword"])
+
+
+@KINDS
+async def test_id_picks_between_near_duplicates(kind):
+    c = FakeClient(foods=[], units=[])
+    for o in (c.add(kind, "Sahne"), c.add(kind, "sahne")):
+        assert [u["id"] for u in _used(await c.create_recipe(_recipe(kind, {"id": o.id, "name": o.name})), kind)] == [o.id]
+    assert c.renamed == []
+
+
+@KINDS
+async def test_id_with_a_different_name_renames_the_object(kind):
+    c = FakeClient(foods=[], units=[])
+    o = c.add(kind, "Sahne")
+    recipe = await c.create_recipe(_recipe(kind, {"id": o.id, "name": "Rahm"}))
+    assert _used(recipe, kind)[0]["name"] == "Rahm" and c.renamed == [(kind, "Sahne", "Rahm")]
+
+
+@KINDS
+async def test_renaming_onto_a_taken_name_fails(kind):
+    c = FakeClient(foods=[], units=[])
+    o, _ = c.add(kind, "Sahne"), c.add(kind, "Rahm")
+    with pytest.raises(TandoorError, match="HTTP 500"):
+        await c.create_recipe(_recipe(kind, {"id": o.id, "name": "Rahm"}))
+
+
+@pytest.mark.parametrize("kind", ["food", "unit"])
+async def test_unknown_food_or_unit_id_is_refused(kind):
+    with pytest.raises(TandoorError, match="HTTP 400"):
+        await FakeClient(foods=[], units=[]).create_recipe(_recipe(kind, {"id": 9, "name": "Sahne"}))
+
+
+async def test_unknown_keyword_id_is_dropped():
+    c = FakeClient(foods=[], units=[])
+    assert (await c.create_recipe(_recipe("keyword", {"id": 9, "name": "Pasta"})))["keywords"] == []
+
+
+async def test_a_recipe_shows_the_current_names():
+    c = FakeClient(foods=[], units=[])
+    recipe = c.add_recipe({"id": 1, **_recipe("food", {"name": "Sahne"})})
+    c.rename("food", "Sahne", "Rahm")
+    assert (await c.recipe(1))["steps"][0]["ingredients"][0]["food"] == {
+        "id": recipe["steps"][0]["ingredients"][0]["food"]["id"], "name": "Rahm", "plural_name": None}

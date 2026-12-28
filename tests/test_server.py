@@ -180,6 +180,6 @@ async def test_corrupt_snapshot_is_tool_error_and_skipped_in_history(mcp, tmp_pa
 
 
 async def test_list_keywords(mcp, fake):
-    fake.extra_keywords.append("Nachtisch")
+    fake.add("keyword", "Nachtisch")
     assert (await _call(mcp, "list_keywords"))["result"] == [{"name": "Grundrezept", "recipes": 1},
                                                              {"name": "Nachtisch", "recipes": 0}]
