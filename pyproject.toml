@@ -1,6 +1,6 @@
 [project]
 name = "tandoor-mcp"
-version = "0.1.0"
+version = "1.0.0"
 description = "claude.ai connector that plans and saves recipes into Tandoor"
 readme = "README.md"
 license = "MIT"
