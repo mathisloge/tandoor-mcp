@@ -229,6 +229,14 @@ class Recipe:
             "is_base_recipe": len(others) != len(self.keywords),
             "steps": steps,
         }
+        try:
+            Draft(**draft)
+        except ValidationError as e:
+            error = e.errors()[0]
+            # Only the checks written in draft.py have German messages.
+            reason = (str(error["ctx"]["error"]) if error["type"] == "value_error"
+                      else f"ungültiger Wert für {'.'.join(map(str, error['loc']))}")
+            raise NotEditable(f"Das Rezept passt nicht in einen Entwurf: {reason}") from None
         return draft, warnings
 
 
@@ -363,12 +371,4 @@ async def editable_draft(recipe: Recipe, client: TandoorClient) -> tuple[dict, l
             linked[link.recipe_id] = parse_recipe(await client.recipe(link.recipe_id))
         except TandoorNotFound:
             linked[link.recipe_id] = None
-    draft, warnings = recipe._draft(linked)
-    try:
-        Draft(**draft)
-    except ValidationError as e:
-        error = e.errors()[0]
-        field = ".".join(str(part) for part in error["loc"])
-        raise NotEditable("Das Rezept passt nicht in einen Entwurf: " + (f"{field}: " if field else "")
-                          + error["msg"].removeprefix("Value error, ")) from None
-    return draft, warnings
+    return recipe._draft(linked)

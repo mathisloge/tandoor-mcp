@@ -313,8 +313,11 @@ async def test_base_recipe_with_a_copy_is_not_editable():
 
 
 async def test_whatever_else_a_draft_rejects_is_not_editable():
-    with pytest.raises(NotEditable, match="servings"):
-        await _editable({**LASAGNE, "servings": -1})
+    recipe = {**LASAGNE, "servings": -1}
+    with pytest.raises(NotEditable, match="Entwurf: ungültiger Wert für servings$"):
+        await _editable(recipe)
+    with pytest.raises(NotEditable, match="Entwurf: ungültiger Wert für servings$"):
+        parse_recipe(recipe).literal_draft()
 
 
 async def test_zero_servings_become_one():
