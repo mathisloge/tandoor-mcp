@@ -73,32 +73,16 @@ class TandoorClient:
     async def units(self) -> list[Named]:
         return [_named(r) for r in await self._all("/api/unit/")]
 
-    async def aliases(self, kind: Literal["FOOD_ALIAS", "UNIT_ALIAS"]) -> dict[str, int]:
-        """normalized alias -> id. Tandoor stores alias (param_1) and target *name* (param_2)."""
-        targets = await (self.foods() if kind == "FOOD_ALIAS" else self.units())
-        by_name = {normalize(t.name): t.id for t in targets}
-        aliases: dict[str, int] = {}
-        for a in await self._all("/api/automation/", {"type": kind}):
-            if a.get("disabled") or not a.get("param_1") or not a.get("param_2"):
-                continue
-            if (target := by_name.get(normalize(a["param_2"]))) is not None:
-                aliases[normalize(a["param_1"])] = target
-        return aliases
-
-    async def _keyword(self, name: str) -> dict | None:
-        for k in await self._all("/api/keyword/", {"query": name}):
-            if normalize(k["name"]) == normalize(name):
-                return k
-        return None
+    async def aliases(self, kind: Literal["FOOD_ALIAS", "UNIT_ALIAS"]) -> dict[str, str]:
+        """normalized alias -> name of its target, which need not exist."""
+        return {normalize(a["param_1"]): a["param_2"] for a in await self._all("/api/automation/", {"type": kind})
+                if not a.get("disabled") and a.get("param_1") and a.get("param_2")}
 
     async def keyword_id(self, name: str) -> int | None:
-        k = await self._keyword(name)
-        return None if k is None else k["id"]
-
-    async def keyword_name(self, name: str) -> str | None:
-        """The stored spelling of a keyword. Tandoor's keyword get-or-create is case-sensitive."""
-        k = await self._keyword(name)
-        return None if k is None else k["name"]
+        """By its exact name, or else the first near-duplicate: the same choice match_keywords makes when saving."""
+        hits = [k for k in await self._all("/api/keyword/", {"query": name}) if normalize(k["name"]) == normalize(name)]
+        hits.sort(key=lambda k: k["name"] != name)
+        return hits[0]["id"] if hits else None
 
     async def keywords(self) -> list[Named]:
         """All keywords, nested ones included (the list endpoint is flat unless asked for a tree)."""
@@ -123,6 +107,10 @@ class TandoorClient:
 
     async def recipe(self, recipe_id: int) -> dict:
         return await self._request("GET", f"/api/recipe/{recipe_id}/")
+
+    async def file(self, file_id: int) -> dict:
+        """A file that steps can have attached. TandoorNotFound if it was deleted."""
+        return await self._request("GET", f"/api/user-file/{file_id}/")
 
     async def all_recipes(self) -> list[dict]:
         """Every recipe in full. The list endpoint carries no steps, so each one is fetched on its own."""
@@ -157,8 +145,9 @@ class TandoorClient:
         return await self._request("POST", "/api/recipe/", json=payload)
 
     async def update_recipe(self, recipe_id: int, payload: dict) -> dict:
-        """PATCH: fields left out stay as they are. Steps without an id are created; steps left out are only
-        detached from the recipe (drf-writable-nested), their rows stay until Tandoor's admin cleanup."""
+        """PATCH: fields left out stay as they are, also in steps and ingredients with an id. Those without one are
+        created; those left out are only detached from the recipe (drf-writable-nested), their rows stay until
+        Tandoor's admin cleanup. An unknown id is skipped without an error, and a failure is not rolled back."""
         return await self._request("PATCH", f"/api/recipe/{recipe_id}/", json=payload)
 
     # Only the integration tests use these two, against the isolated test space.

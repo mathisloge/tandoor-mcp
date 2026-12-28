@@ -28,18 +28,17 @@ async def test_sends_bearer_token_and_follows_pages():
     assert seen[0].url.params["page_size"] == "200"
 
 
-async def test_aliases_resolve_target_names_to_ids():
+async def test_aliases_name_their_targets():
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/api/food/":
-            return httpx.Response(200, json={"next": None, "results": [{"id": 7, "name": "Hackfleisch"}]})
+        assert request.url.path == "/api/automation/"
         assert request.url.params["type"] == "FOOD_ALIAS"
         return httpx.Response(200, json={"next": None, "results": [
             {"param_1": "Hack", "param_2": "Hackfleisch", "disabled": False},
-            {"param_1": "Gehacktes", "param_2": "gibt es nicht", "disabled": False},
+            {"param_1": "Gehacktes", "param_2": "", "disabled": False},
             {"param_1": "Faschiertes", "param_2": "Hackfleisch", "disabled": True},
         ]})
 
-    assert await _client(handler).aliases("FOOD_ALIAS") == {"hack": 7}
+    assert await _client(handler).aliases("FOOD_ALIAS") == {"hack": "Hackfleisch"}
 
 
 async def test_error_status_raises_tandoor_error():
@@ -68,6 +67,13 @@ async def test_base_recipes_filter_by_keyword_and_load_full_recipes():
         return httpx.Response(200, json={"id": 12, "name": "Bolognese", "steps": []})
 
     assert await _client(handler).base_recipes() == [{"id": 12, "name": "Bolognese", "steps": []}]
+
+
+async def test_keyword_id_prefers_the_exact_name():
+    client = _client(lambda r: httpx.Response(200, json={"next": None, "results": [
+        {"id": 3, "name": "grundrezept"}, {"id": 4, "name": "Grundrezept"}]}))
+    assert await client.keyword_id("Grundrezept") == 4
+    assert await client.keyword_id("GRUNDREZEPT") == 3
 
 
 async def test_no_base_keyword_means_no_base_recipes():
@@ -150,3 +156,13 @@ async def test_keyword_usage_counts_recipes_per_keyword():
 
     assert await _client(handler).keyword_usage() == [
         {"name": "vegetarisch", "recipes": 2}, {"name": "Indisch", "recipes": 1}, {"name": "Nachtisch", "recipes": 0}]
+
+
+async def test_missing_file_is_not_found():
+    def handler(request: httpx.Request) -> httpx.Response:
+        found = request.url.path == "/api/user-file/3/"
+        return httpx.Response(200, json={"id": 3, "name": "skizze.pdf"}) if found else httpx.Response(404)
+
+    assert (await _client(handler).file(3))["name"] == "skizze.pdf"
+    with pytest.raises(TandoorNotFound):
+        await _client(handler).file(4)

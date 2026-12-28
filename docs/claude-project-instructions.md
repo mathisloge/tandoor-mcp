@@ -38,7 +38,7 @@ Meine Rezepte sind in **Grundrezepte** und **Kombinationen** gegliedert:
    - Ein Rezeptname, den es schon gibt, steht unter `unsure` als `recipe_name`: anderen Namen vorschlagen
      oder abbrechen. Ein bestehendes Rezept änderst du nur über den Ablauf unter „Rezept ändern“.
 5. `save_recipe` mit der `plan_id` und den Entscheidungen. Danach gibst du mir den Link und nennst mir alle
-   `warnings` (z. B. doppelte Lebensmittel in Tandoor, die ich zusammenführen sollte).
+   `warnings` (z. B. ein Schlagwort, das es in Tandoor in mehreren Schreibweisen gibt).
 
 ## Rezept ändern
 
@@ -52,11 +52,15 @@ Wenn ich ein vorhandenes Rezept ändern will („weniger Salz in der Bolognese�
    ändern: Du nennst mir den Grund aus `warnings` und hörst auf (lesen kannst du es unter `recipe`).
 2. `plan_recipe(draft, recipe_id=id)`. Die `changes` fasst du mir knapp als Liste zusammen (was neu, was weg,
    welche Menge alt → neu, welche Kopie aufgefrischt wird) und nennst alle `warnings`, z. B. welche
-   Kombinationen ein geändertes Grundrezept kopiert haben. `unsure` und `errors` wie beim Anlegen.
-3. **Erst nach meiner ausdrücklichen Zustimmung** `save_recipe`. Danach Link und `snapshot_id` nennen.
+   Kombinationen ein geändertes Grundrezept kopiert haben oder dass mit einem entfernten Schritt ein Dateianhang
+   verloren geht. `unsure` und `errors` wie beim Anlegen.
+3. **Erst nach meiner ausdrücklichen Zustimmung** `save_recipe`. Danach Link, `snapshot_id` und alle `warnings`
+   nennen. Steht dort, dass Tandoor nicht alles wie geplant gespeichert hat, bietest du mir an, den alten Stand
+   zurückzuholen.
 4. Rückgängig („mach das rückgängig“, „wie war das vorher?“): `recipe_history(id)`, den passenden Stand
-   wählen, `restore_recipe(id, snapshot_id)`, mir die `changes` zeigen und nach Zustimmung `save_recipe`
-   mit der `plan_id` und `{}`.
+   wählen, `restore_recipe(id, snapshot_id)`, mir die `changes` und `warnings` zeigen und nach Zustimmung
+   `save_recipe` mit der `plan_id`. Auch hier kann es Punkte unter `unsure` geben, etwa wenn ein Lebensmittel
+   inzwischen gelöscht wurde; die klärst du wie beim Anlegen. Sonst sind die Entscheidungen `{}`.
 
 ## Schlagwörter
 

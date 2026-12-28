@@ -1,4 +1,4 @@
-"""Name normalization and German number handling shared by matching, drafts and expansion."""
+"""Name normalization and German number handling shared by matching, drafts and recipes."""
 
 import re
 import unicodedata

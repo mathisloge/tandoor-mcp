@@ -1,12 +1,12 @@
 import pytest
 
 from fake_client import FakeClient
+from recipe_fixtures import BOLOGNESE
 from tandoor_mcp.draft import Draft
 from tandoor_mcp.planner import build_plan
-from tandoor_mcp.matching import Named
-from tandoor_mcp.saver import Abort, Create, Rename, SaveError, Use, save_plan
+from tandoor_mcp.matching import Abort, Create, Named, Rename, Use
+from tandoor_mcp.saver import SaveError, save_plan
 from tandoor_mcp.tandoor import TandoorError
-from test_planner import BOLOGNESE
 
 URL = "https://cook.example.com"
 
@@ -26,8 +26,13 @@ async def _plan(client, steps, **kw):
     return await build_plan(_draft(steps, **kw), client)
 
 
+def _key(plan, text: str) -> str:
+    return next(i.key for i in plan.items if i.input == text)
+
+
 def _payload(client) -> dict:
     assert client.implicitly_created == [], "Tandoor would have created these on its own"
+    assert client.renamed == [], "Tandoor would have renamed these for every recipe"
     return client.payloads[-1]
 
 
@@ -48,7 +53,7 @@ async def test_error_items_block_save(client):
 async def test_abort_raises_without_writes(client):
     plan = await _plan(client, [{"ingredients": [{"food": "frische Zwiebel"}, {"food": "Yuzukosho"}]}])
     with pytest.raises(SaveError, match="abgebrochen"):
-        await save_plan(plan, {"food:frische zwiebel": Abort(abort=True)}, client, URL)
+        await save_plan(plan, {_key(plan, "frische Zwiebel"): Abort(abort=True)}, client, URL)
     assert client.created == []
 
 
@@ -61,22 +66,22 @@ async def test_unknown_decision_key_raises(client):
 async def test_use_decision_references_candidate(client):
     plan = await _plan(client, [{"ingredients": [{"food": "frische Zwiebel", "amount": 1}]}])
     zwiebel = client.food("Zwiebel")
-    await save_plan(plan, {"food:frische zwiebel": Use(use=zwiebel.id)}, client, URL)
+    await save_plan(plan, {_key(plan, "frische Zwiebel"): Use(use=zwiebel.id)}, client, URL)
     ing = _payload(client)["steps"][0]["ingredients"][0]
-    assert ing["food"] == {"name": "Zwiebel"}
+    assert ing["food"] == {"id": zwiebel.id, "name": "Zwiebel"}
     assert client.created == [("recipe", "Testlasagne")]
 
 
 async def test_use_decision_with_unknown_id_raises(client):
     plan = await _plan(client, [{"ingredients": [{"food": "frische Zwiebel"}]}])
     with pytest.raises(SaveError):
-        await save_plan(plan, {"food:frische zwiebel": Use(use=987654)}, client, URL)
+        await save_plan(plan, {_key(plan, "frische Zwiebel"): Use(use=987654)}, client, URL)
     assert client.created == []
 
 
 async def test_create_decision_creates_food(client):
     plan = await _plan(client, [{"ingredients": [{"food": "frische Zwiebel", "amount": 1}]}])
-    result = await save_plan(plan, {"food:frische zwiebel": Create(create=True)}, client, URL)
+    result = await save_plan(plan, {_key(plan, "frische Zwiebel"): Create(create=True)}, client, URL)
     assert ("food", "frische Zwiebel") in client.created and result.created_foods == ["frische Zwiebel"]
 
 
@@ -90,7 +95,7 @@ async def test_new_unit_requires_explicit_create(client):
     plan = await _plan(client, [{"ingredients": [{"food": "Zwiebel", "amount": 1, "unit": "Messerspitze"}]}])
     with pytest.raises(SaveError, match="Messerspitze"):
         await save_plan(plan, {}, client, URL)
-    result = await save_plan(plan, {"unit:messerspitze": Create(create=True)}, client, URL)
+    result = await save_plan(plan, {_key(plan, "Messerspitze"): Create(create=True)}, client, URL)
     assert result.created_units == ["Messerspitze"]
 
 
@@ -98,7 +103,7 @@ async def test_save_uses_stored_names(client):
     plan = await _plan(client, [{"ingredients": [{"food": "Zwiebeln", "amount": 2, "unit": "Esslöffel"}]}])
     await save_plan(plan, {}, client, URL)
     ing = _payload(client)["steps"][0]["ingredients"][0]
-    assert ing["food"] == {"name": "Zwiebel"} and ing["unit"] == {"name": "EL"} and ing["amount"] == "2"
+    assert ing["food"] == {"id": client.food("Zwiebel").id, "name": "Zwiebel"} and ing["unit"]["name"] == "EL" and ing["amount"] == "2"
 
 
 async def test_rename_recipe(client):
@@ -132,7 +137,7 @@ async def test_name_taken_since_planning_aborts(client):
 
 async def test_revalidation_detects_deleted_food(client):
     plan = await _plan(client, [{"ingredients": [{"food": "Zwiebel"}, {"food": "Yuzukosho"}]}])
-    client.remove_food("Zwiebel")
+    client.remove("food", "Zwiebel")
     with pytest.raises(SaveError, match="neu planen"):
         await save_plan(plan, {}, client, URL)
     assert client.created == []
@@ -148,7 +153,7 @@ async def test_revalidation_detects_base_recipe_no_longer_base(client):
 
 async def test_write_order_units_foods_recipe(client):
     plan = await _plan(client, [{"ingredients": [{"food": "Yuzukosho", "amount": 1, "unit": "Messerspitze"}]}])
-    await save_plan(plan, {"unit:messerspitze": Create(create=True)}, client, URL)
+    await save_plan(plan, {_key(plan, "Messerspitze"): Create(create=True)}, client, URL)
     assert [kind for kind, _ in client.created] == ["unit", "food", "recipe"]
 
 
@@ -177,7 +182,7 @@ async def test_recipe_payload(client):
 async def test_base_recipe_keyword_added(client):
     plan = await _plan(client, [{"name": "x"}], name="Béchamel", is_base_recipe=True, keywords=["Soße"])
     await save_plan(plan, {}, client, URL)
-    assert _payload(client)["keywords"] == [{"name": "Soße"}, {"name": "Grundrezept"}]
+    assert [k["name"] for k in _payload(client)["keywords"]] == ["Soße", "Grundrezept"]
 
 
 async def test_partial_failure_reports_created_foods(client):
@@ -188,13 +193,12 @@ async def test_partial_failure_reports_created_foods(client):
     assert "Yuzukosho" in str(e.value) and "angelegt" in str(e.value)
 
 
-async def test_ambiguous_food_name_warns():
-    client = FakeClient(foods=[Named(25, "Tomaten"), Named(368, "Tomate", "Tomaten")])
+async def test_exact_food_name_that_is_also_a_plural_is_used_without_asking():
+    client = FakeClient(foods=[Named(368, "Tomate", "Tomaten"), Named(25, "Tomaten")])
     plan = await _plan(client, [{"ingredients": [{"food": "Tomaten", "amount": 400, "unit": "g"}]}])
-    assert plan.summary()["unsure"][0]["key"] == "food:tomaten"
-    result = await save_plan(plan, {"food:tomaten": Use(use=25), "unit:g": Create(create=True)}, client, URL)
-    [warning] = result.warnings
-    assert "id 25" in warning and "id 368" in warning and "zusammenführen" in warning
+    assert plan.summary()["unsure"] == []
+    result = await save_plan(plan, {}, client, URL)
+    assert _payload(client)["steps"][0]["ingredients"][0]["food"] == {"id": 25, "name": "Tomaten"} and result.warnings == []
 
 
 async def test_unambiguous_save_has_no_warnings(client):
@@ -206,7 +210,8 @@ async def test_keywords_use_stored_spelling(client):
     client.add_recipe({"id": 13, "name": "Alt", "steps": [], "keywords": [{"name": "Hauptspeise"}]}, base=False)
     plan = await _plan(client, [{"name": "x"}], keywords=["hauptspeise", "Neu"])
     await save_plan(plan, {}, client, URL)
-    assert _payload(client)["keywords"] == [{"name": "Hauptspeise"}, {"name": "Neu"}]
+    assert _payload(client)["keywords"] == [{"id": client.add("keyword", "Hauptspeise").id, "name": "Hauptspeise"},
+                                            {"name": "Neu"}]
 
 
 async def test_failed_create_reports_possibly_partial_recipe(client):

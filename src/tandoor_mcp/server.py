@@ -3,6 +3,7 @@
 import os
 import sys
 from pathlib import Path
+from typing import Awaitable
 from urllib.parse import urlsplit
 from dataclasses import dataclass, fields
 
@@ -12,10 +13,10 @@ from fastmcp.server.auth import AuthProvider
 
 from tandoor_mcp.auth import AllowedUserMiddleware, build_auth
 from tandoor_mcp.draft import Draft
-from tandoor_mcp.editable import NotEditable, editable_recipe, recipe_to_draft
-from tandoor_mcp.matching import Named
-from tandoor_mcp.planner import PlanKind, PlanStore, build_plan
-from tandoor_mcp.saver import Decision, SaveError, save_plan
+from tandoor_mcp.matching import Decision, Named
+from tandoor_mcp.planner import Plan, PlanStore, build_plan, build_restore
+from tandoor_mcp.recipe import NotEditable, editable_draft, parse_recipe
+from tandoor_mcp.saver import SaveError, save_plan
 from tandoor_mcp.snapshots import SnapshotStore
 from tandoor_mcp.tandoor import TandoorClient, TandoorError, TandoorNotFound
 
@@ -29,7 +30,8 @@ Bolognese, Béchamel) oder Kombinationen, die Grundrezepte mit einem Faktor einb
 4. save_recipe mit plan_id und den Entscheidungen; den Link und alle „warnings“ an den Nutzer geben.
 Neue Grundrezepte zuerst speichern, dann die Kombination mit deren id.
 Ändern: get_recipe, nur den draft anpassen, plan_recipe mit recipe_id; „changes“ knapp zeigen, erst nach Zustimmung
-save_recipe. Rückgängig: recipe_history, restore_recipe, Diff zeigen, nach Zustimmung save_recipe.
+save_recipe. Rückgängig: recipe_history, restore_recipe, „changes“ und „warnings“ zeigen, „unsure“ klären (auch hier
+möglich), nach Zustimmung save_recipe.
 Schlagwörter: mit list_keywords die vorhandenen holen und 2–4 passende in deren Schreibweise vorschlagen (Gang,
 Küche, Eigenschaft wie gesund oder Comfort-Food). Neue nur, wenn nichts passt; „new_keywords“ im Plan nennen.
 """
@@ -58,32 +60,6 @@ def _named(n: Named) -> dict:
     return {"id": n.id, "name": n.name, "plural_name": n.plural_name}
 
 
-def _ingredient_line(ing: dict) -> str:
-    if ing.get("is_header"):
-        return f"## {ing.get('note', '')}"
-    parts = []
-    if not ing.get("no_amount") and ing.get("amount"):
-        parts.append(f"{ing['amount']:g}" if isinstance(ing["amount"], float) else str(ing["amount"]))
-    if ing.get("unit"):
-        parts.append(ing["unit"]["name"])
-    if ing.get("food"):
-        parts.append(ing["food"]["name"])
-    if ing.get("note"):
-        parts.append(f"({ing['note']})")
-    return " ".join(parts)
-
-
-def _readable(recipe: dict) -> dict:
-    """A read-only view for recipes get_recipe cannot turn into a draft."""
-    return {
-        "name": recipe["name"], "servings": recipe.get("servings"),
-        "keywords": [k["name"] for k in recipe.get("keywords") or []],
-        "steps": [{"name": s.get("name") or "", "instruction": s.get("instruction") or "",
-                   "ingredients": [_ingredient_line(i) for i in s.get("ingredients") or []]}
-                  for s in sorted(recipe.get("steps") or [], key=lambda s: s.get("order", 0))],
-    }
-
-
 def _message(e: Exception) -> str:
     return str(e.args[0]) if isinstance(e, KeyError) and e.args else str(e)
 
@@ -97,9 +73,9 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
     plans = PlanStore()
     snapshots = snapshots or SnapshotStore(Path("/data/snapshots"))
 
-    async def plan_and_keep(draft: Draft, recipe_id: int | None, kind: PlanKind | None = None) -> dict:
+    async def keep(planning: Awaitable[Plan]) -> dict:
         try:
-            plan = await build_plan(draft, client, recipe_id, kind)
+            plan = await planning
         except TandoorError as e:
             raise ToolError(str(e)) from None
         plans.put(plan)
@@ -109,11 +85,11 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
     async def list_base_recipes(query: str | None = None) -> list[dict]:
         """Grundrezepte (Schlagwort „Grundrezept“) mit id, Portionen und Zutaten. Optional nach Namen filtern."""
         try:
-            recipes = await client.base_recipes(query)
+            recipes = [parse_recipe(r) for r in await client.base_recipes(query)]
         except TandoorError as e:
             raise ToolError(str(e)) from None
-        return [{"id": r["id"], "name": r["name"], "servings": r.get("servings"),
-                 "ingredients": [_ingredient_line(i) for s in r.get("steps", []) for i in s.get("ingredients", [])]}
+        return [{"id": r.id, "name": r.name, "servings": r.servings,
+                 "ingredients": [i.readable() for s in r.steps for i in s.ingredients]}
                 for r in recipes]
 
     @app.tool
@@ -124,17 +100,17 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
         aufgebaut. draft ist null, wenn sich das Rezept nicht ändern lässt (Grund unter warnings); dann steht es
         nur zum Lesen unter recipe."""
         try:
-            recipe = await client.recipe(id)
+            recipe = parse_recipe(await client.recipe(id))
             try:
-                draft, warnings = await editable_recipe(recipe, client)
+                draft, warnings = await editable_draft(recipe, client)
             except NotEditable as e:
                 draft, warnings = None, [str(e)]
         except TandoorNotFound:
             raise ToolError(f"Rezept {id} nicht gefunden") from None
         except TandoorError as e:
             raise ToolError(str(e)) from None
-        out = {"id": recipe["id"], "updated_at": recipe.get("updated_at"), "draft": draft, "warnings": warnings}
-        return out if draft is not None else {**out, "recipe": _readable(recipe)}
+        out = {"id": recipe.id, "updated_at": recipe.updated_at, "draft": draft, "warnings": warnings}
+        return out if draft is not None else {**out, "recipe": recipe.readable()}
 
     @app.tool
     async def search_foods(text: str) -> list[dict]:
@@ -171,20 +147,23 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
 
         Mit recipe_id wird das bestehende Rezept geändert statt ein neues angelegt (draft vorher mit get_recipe
         holen). Dann kommt changes dazu: was sich gegenüber dem Stand in Tandoor ändern würde — dem Nutzer knapp
-        zeigen, bevor gespeichert wird.
+        zeigen, bevor gespeichert wird. Alles andere bleibt, auch was der draft nicht enthält (Dateianhänge,
+        ausgeblendete Zutatentabellen); was doch verloren geht, steht unter warnings. base_recipe in changes: das
+        kopierte Grundrezept heißt inzwischen anders [alt, neu].
 
         draft: {"name", "servings", "description"?, "servings_text"?, "working_time"?, "waiting_time"?,
         "keywords"?, "is_base_recipe"?, "steps": [ {"name"?, "instruction"?, "time"?, "ingredients": [{"food",
         "amount"?, "unit"?, "note"?, "plural"?, "is_header"?}]} | {"base_recipe": {"id"} | {"name"}, "factor"?,
         "name"?} ]}. Mengen als Zahl oder „0,5“/„1/2“; Zeiten in Minuten."""
-        return await plan_and_keep(draft, recipe_id)
+        return await keep(build_plan(draft, client, recipe_id))
 
     @app.tool
     async def save_recipe(plan_id: str, decisions: dict[str, Decision]) -> dict:
         """Den geprüften Plan in Tandoor anlegen bzw. das Rezept ändern oder wiederherstellen. decisions: je
         Schlüssel eines unsicheren Punkts {"use": <id>}, {"create": true}, {"rename": "<Name>"} oder
         {"abort": true}. Für den Rezeptnamen ("recipe_name") nur rename oder abort. Neue Einheiten nur mit
-        {"create": true}. Beim Ändern wird vorher ein Snapshot des alten Stands gespeichert (snapshot_id)."""
+        {"create": true}. Beim Ändern wird vorher ein Snapshot des alten Stands gespeichert (snapshot_id). Alle
+        warnings dem Nutzer nennen, z. B. wenn Tandoor etwas anders gespeichert hat als geplant."""
         try:
             plan = plans.get(plan_id)
         except KeyError as e:
@@ -209,8 +188,13 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
     @app.tool
     async def restore_recipe(recipe_id: int, snapshot_id: str) -> dict:
         """Einen Stand aus recipe_history zurückholen. Schreibt NICHTS: liefert einen Plan wie plan_recipe (mit
-        changes). Erst nach Zustimmung des Nutzers save_recipe(plan_id, {}) aufrufen; dabei wird der aktuelle
-        Stand vorher selbst gesichert."""
+        changes). Zurück kommen Name, Texte, Zeiten, Portionen, Schlagwörter und alle Schritte mit Zutaten, Dateianhang
+        (in changes: file) und Anzeige-Einstellungen (show_ingredients_table: Zutatentabelle, show_as_header:
+        Überschrift); Freigaben, Nährwerte, Bild u. Ä. bleiben, wie sie sind. Was sich nicht zurückholen lässt, steht
+        unter warnings. Lebensmittel, Einheiten und Schlagwörter, die inzwischen anders heißen, werden wiedererkannt.
+        Unter unsure können Punkte stehen, etwa wenn ein Lebensmittel inzwischen gelöscht wurde: wie bei plan_recipe
+        mit dem Nutzer klären. Erst nach Zustimmung des Nutzers save_recipe mit plan_id und den Entscheidungen
+        aufrufen ({} ohne unsichere Punkte); dabei wird der aktuelle Stand vorher selbst gesichert."""
         try:
             snapshot = snapshots.load(recipe_id, snapshot_id)
         except KeyError as e:
@@ -218,10 +202,9 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
         except (OSError, ValueError) as e:  # ValueError: the file is not valid JSON
             raise ToolError(f"Snapshot {snapshot_id} ist nicht lesbar: {e}") from None
         try:
-            draft = Draft(**recipe_to_draft(snapshot["recipe"], {}, literal=True)[0])
+            return await keep(build_restore(parse_recipe(snapshot["recipe"]), client, recipe_id))
         except (KeyError, TypeError, ValueError) as e:  # ValueError covers NotEditable and pydantic's ValidationError
             raise ToolError(f"Snapshot {snapshot_id} lässt sich nicht wiederherstellen: {e}") from None
-        return await plan_and_keep(draft, recipe_id, "restore")
 
     return app
 

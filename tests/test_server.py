@@ -5,9 +5,9 @@ from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
 from fake_client import FakeClient
+from recipe_fixtures import BOLOGNESE
 from tandoor_mcp.server import Settings, create_app
 from tandoor_mcp.snapshots import SnapshotStore
-from test_planner import BOLOGNESE
 
 URL = "https://cook.example.com"
 TOOLS = {"list_base_recipes", "get_recipe", "search_foods", "search_units", "plan_recipe", "save_recipe", "list_keywords",
@@ -41,10 +41,11 @@ async def test_plan_then_save_via_tools(mcp, fake):
         {"name": "Schichten", "ingredients": [{"food": "Zwiebel", "amount": 1}, {"food": "frische Zwiebel", "amount": 1}]},
     ]}
     plan = (await mcp.call_tool("plan_recipe", {"draft": draft})).structured_content
-    assert plan["unsure"][0]["key"] == "food:frische zwiebel"
+    [unsure] = plan["unsure"]
+    assert unsure["input"] == "frische Zwiebel"
     zwiebel = fake.food("Zwiebel").id
     saved = (await mcp.call_tool("save_recipe", {"plan_id": plan["plan_id"],
-                                                 "decisions": {"food:frische zwiebel": {"use": zwiebel}}})).structured_content
+                                                 "decisions": {unsure["key"]: {"use": zwiebel}}})).structured_content
     assert saved["url"] == f"https://cook.example.com/recipe/{saved['recipe_id']}"
     assert fake.payloads[-1]["steps"][0]["name"] == "Bolognese (2×)"
 
@@ -86,6 +87,13 @@ async def test_get_recipe_not_editable_gives_warning(mcp, fake):
     recipe = await _call(mcp, "get_recipe", id=12)
     assert recipe["draft"] is None and "step_recipe" in recipe["warnings"][0]
     assert recipe["recipe"]["name"] == "Bolognese" and recipe["recipe"]["steps"][0]["ingredients"] == ["500 g Hackfleisch"]
+
+
+async def test_get_recipe_with_an_unusable_amount_gives_the_reason(mcp, fake):
+    fake.recipes[12]["steps"][0]["ingredients"][0]["amount"] = -1
+    recipe = await _call(mcp, "get_recipe", id=12)
+    assert recipe["draft"] is None and "Hackfleisch" in recipe["warnings"][0]
+    assert recipe["recipe"]["steps"][0]["ingredients"] == ["-1 g Hackfleisch"]
 
 
 async def test_update_via_tools_returns_snapshot_id(mcp, fake):
@@ -173,6 +181,6 @@ async def test_corrupt_snapshot_is_tool_error_and_skipped_in_history(mcp, tmp_pa
 
 
 async def test_list_keywords(mcp, fake):
-    fake.extra_keywords.append("Nachtisch")
+    fake.add("keyword", "Nachtisch")
     assert (await _call(mcp, "list_keywords"))["result"] == [{"name": "Grundrezept", "recipes": 1},
                                                              {"name": "Nachtisch", "recipes": 0}]
