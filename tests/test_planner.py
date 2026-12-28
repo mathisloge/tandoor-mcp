@@ -243,11 +243,17 @@ async def test_base_recipe_is_not_listed_as_its_own_copy(client):
     assert not any("Kopiert in" in w for w in (await build_plan(draft, client, recipe_id=12)).warnings)
 
 
-async def test_step_with_file_warns(client):
+async def test_only_removing_a_step_with_a_file_warns(client):
     recipe = _lasagne(client)
-    recipe["steps"][1]["file"] = {"id": 3, "name": "skizze.pdf"}
-    s = (await _update_plan(client, 40)).summary()
-    assert any("Schichten" in w and "Dateianhang" in w for w in s["warnings"])
+    recipe["steps"][1]["file"] = client.add_file("skizze.pdf")
+    assert (await _update_plan(client, 40, servings=6)).warnings == []
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(40)), client)
+    [warning] = (await _update_plan(client, 40, steps=draft["steps"][:1])).warnings
+    assert "„Schichten“" in warning and "Dateianhang „skizze.pdf“" in warning
+    renamed = {**draft["steps"][1], "name": "Aufschichten"}
+    plan = await _update_plan(client, 40, steps=[draft["steps"][0], renamed])
+    assert plan.warnings == [] and plan.changes["steps"] == [
+        {"step": "Aufschichten", "status": "changed", "name": ["Schichten", "Aufschichten"]}]
 
 
 async def test_unknown_recipe_id_raises_not_found(client):

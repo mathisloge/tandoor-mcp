@@ -1,4 +1,5 @@
 import copy
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -7,8 +8,8 @@ from fake_client import FakeClient
 from recipe_fixtures import BASE, BOLOGNESE, LASAGNE, copy_json, drafted, header_json, ingredient_json
 from tandoor_mcp.draft import BASE_KEYWORD, BaseRecipeStepIn, Draft
 from tandoor_mcp.matching import Named
-from tandoor_mcp.recipe import (Link, NotCopyable, NotEditable, copy_step, draft_recipe, editable_draft, keyword_names,
-                                 parse_recipe)
+from tandoor_mcp.recipe import (Ingredient, Link, NotCopyable, NotEditable, Recipe, copy_step, draft_recipe,
+                                 editable_draft, keyword_names, parse_recipe)
 
 BECHAMEL = {
     "id": 31, "name": "Parmesan-Béchamel", "servings": 4,
@@ -178,15 +179,15 @@ def test_payload_of_a_draft_with_plain_and_base_steps():
     copies = {0: copy_step(draft.steps[0], parse_recipe(BECHAMEL))}
     recipe = draft_recipe(draft, "Lasagne", [Named(8, "Pasta"), Named(None, "Neu")], copies,
                           lambda kind, name: stored[kind, name])
-    payload = recipe.update_payload()
-    assert recipe.steps[0] is copies[0]
+    payload = recipe.create_payload()
     [copied, plain] = payload.pop("steps")
     assert payload == {"name": "Lasagne", "description": "Lecker", "servings": 4, "servings_text": "Portionen",
-                       "working_time": 20, "waiting_time": 40, "keywords": [{"id": 8, "name": "Pasta"}, {"name": "Neu"}]}
+                       "working_time": 20, "waiting_time": 40, "keywords": [{"id": 8, "name": "Pasta"}, {"name": "Neu"}],
+                       "internal": True}
     assert copied["order"] == 0 and copied["name"] == "Parmesan-Béchamel (2×)"
     assert plain == {
         "name": "Schichten", "instruction": "Schichten.", "time": 5, "order": 1, "step_recipe": None,
-        "show_ingredients_table": True, "ingredients": [
+        "ingredients": [
             {"food": {"id": 5, "name": "Lasagneplatten"}, "unit": {"id": 6, "name": "g"}, "amount": "250", "note": "trocken",
              "order": 0, "is_header": False, "no_amount": False},
             {"food": None, "unit": None, "amount": "0", "note": "Zum Belegen", "order": 1, "is_header": True,
@@ -195,10 +196,37 @@ def test_payload_of_a_draft_with_plain_and_base_steps():
              "no_amount": True}]}
 
 
-def test_only_the_create_payload_says_internal():
-    recipe = drafted(Draft(name="A", steps=[{"name": "x"}]))
-    assert recipe.create_payload() == {**recipe.update_payload(), "internal": True}
-    assert "internal" not in recipe.update_payload()
+def _rows() -> Recipe:
+    return parse_recipe({**LASAGNE, "steps": [{
+        "id": 7, "name": "Schichten", "instruction": "Schichten.", "order": 0, "show_ingredients_table": False,
+        "file": {"id": 3, "name": "a.pdf", "preview": ""}, "ingredients": [
+            ingredient_json("Mehl", 0.3333, id=70, original_text="1/3 g Mehl"), ingredient_json("Salz", 1, order=1, id=71)]}]})
+
+
+def test_payload_of_unchanged_rows_is_only_their_ids_and_order():
+    payload = _rows().update_payload(_rows())
+    assert payload["steps"] == [{"id": 7, "order": 0, "ingredients": [{"id": 70, "order": 0}, {"id": 71, "order": 1}]}]
+    assert "internal" not in payload and payload["servings"] == 4
+
+
+def test_payload_of_changed_and_new_rows():
+    """What changed is sent, the rest left out; a new row is always complete, or Tandoor fails halfway."""
+    [step] = _rows().steps
+    mehl, salz = step.ingredients
+    new = replace(_rows(), steps=(replace(step, time=5, ingredients=(
+        replace(salz, note="grob"), Ingredient(Named(9, "Zucker"), None, None, ""), replace(mehl, raw_amount=2))),))
+    assert new.update_payload(_rows())["steps"] == [{"id": 7, "order": 0, "time": 5, "ingredients": [
+        {"id": 71, "order": 0, "note": "grob"},
+        {"food": {"id": 9, "name": "Zucker"}, "unit": None, "amount": "0", "note": "", "order": 1, "is_header": False,
+         "no_amount": True},
+        {"id": 70, "order": 2, "amount": "2"}]}]
+
+
+def test_copy_takes_no_rows_and_unmanaged_fields_of_the_base_recipe():
+    base = parse_recipe({**BASE, "steps": [{**BASE["steps"][0], "id": 1, "file": {"id": 3, "name": "a.pdf"}, "ingredients": [
+        ingredient_json("Mehl", 1, id=70, original_text="1 g Mehl")]}]})
+    step = copy_step(BaseRecipeStepIn(base_recipe={"id": 12}), base)
+    assert (step.id, step.unmanaged, step.ingredients[0].id, step.ingredients[0].original_text) == (None, {}, None, "")
 
 
 def test_keyword_names_include_the_base_keyword():

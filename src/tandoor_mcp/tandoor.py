@@ -141,8 +141,9 @@ class TandoorClient:
         return await self._request("POST", "/api/recipe/", json=payload)
 
     async def update_recipe(self, recipe_id: int, payload: dict) -> dict:
-        """PATCH: fields left out stay as they are. Steps without an id are created; steps left out are only
-        detached from the recipe (drf-writable-nested), their rows stay until Tandoor's admin cleanup."""
+        """PATCH: fields left out stay as they are, also in steps and ingredients with an id. Those without one are
+        created; those left out are only detached from the recipe (drf-writable-nested), their rows stay until
+        Tandoor's admin cleanup. An unknown id is skipped without an error, and a failure is not rolled back."""
         return await self._request("PATCH", f"/api/recipe/{recipe_id}/", json=payload)
 
     # Only the integration tests use these two, against the isolated test space.

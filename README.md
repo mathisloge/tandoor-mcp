@@ -7,6 +7,8 @@ A [claude.ai](https://claude.ai) connector (remote MCP server) that plans recipe
   match, which are uncertain, what would be created. Only `save_recipe` writes.
 - **Base recipes.** A combination uses base recipes with a factor (lasagne = bolognese ×1 + béchamel ×2). They are
   copied in at that factor, so amounts on the shopping list are right.
+- **Careful edits.** Changing a recipe touches only what the plan showed. Attached files, hidden ingredient tables and
+  whatever else you set up in Tandoor stay.
 - **Undo.** Every change to an existing recipe first saves its old state. `recipe_history` lists these states and
   `restore_recipe` brings one back. Nothing is ever deleted.
 

@@ -243,7 +243,6 @@ async def test_update_combination_refreshes_copy_and_shopping_stays_exact(client
 
 
 async def test_restore_roundtrip(client, tmp_path):
-    from tandoor_mcp.diff import diff_recipe, is_empty
     from tandoor_mcp.draft import Draft
     from tandoor_mcp.planner import build_plan
     from tandoor_mcp.recipe import parse_recipe
@@ -267,8 +266,7 @@ async def test_restore_roundtrip(client, tmp_path):
     restored = await _save_plan(client, plan, store)
     after = await client.recipe(recipe_id)
     assert restored.recipe_id == recipe_id and after["servings"] == 2
-    changes = diff_recipe(parse_recipe(after), parse_recipe(before))
-    assert is_empty(changes), changes
+    assert after["steps"] == before["steps"]
     assert len(store.history(recipe_id)) == 2
 
 
@@ -342,3 +340,86 @@ async def test_rename_to_an_existing_food_uses_it(client):
     [item] = plan.summary()["unsure"]
     saved = await save_plan(plan, {item["key"]: Rename(rename=food.name.upper())}, client, "https://cook.example.com")
     assert saved.created_foods == [] and _used(await client.recipe(saved.recipe_id), "food") == [food.id]
+
+
+# --- rows are updated in place ------------------------------------------------------------------------------------
+
+async def _set_up(client, s: str) -> dict:
+    """A copy, a step someone set up in Tandoor (file, no table, no header, imported ingredients) and a third step."""
+    base = await _save(client, {"name": f"Testbasis {s}", "servings": 1, "is_base_recipe": True, "steps": [
+        {"name": "Kochen", "ingredients": [{"food": f"Testreis {s}", "amount": 100, "unit": "g"}]}]})
+    recipe_id = await _save(client, {"name": f"Testzeilen {s}", "servings": 1, "steps": [
+        {"base_recipe": {"id": base}, "factor": 2}]})
+    [copy] = (await client.recipe(recipe_id))["steps"]
+    file = await client._request("POST", "/api/user-file/", data={"name": f"Skizze {s}"},
+                                 files={"file": ("skizze.pdf", b"%PDF-1.4 test", "application/pdf")})
+    await client.update_recipe(recipe_id, {"steps": [
+        {"id": copy["id"], "order": 0},
+        {**_step([{**_ing(f"Testmehl {s}", "0.3333333333333333"), "original_text": "1/3 g Mehl"},
+                  {**_ing(f"Testsalz {s}", "2", None, 1), "original_text": "2 Salz"}], "Teig", "Kneten."),
+         "order": 1, "file": file, "show_ingredients_table": False, "show_as_header": False},
+        {**_step([_ing(f"Testöl {s}", "3")], "Backen", "Backen."), "order": 2}]})
+    return await client.recipe(recipe_id)
+
+
+def _row_ids(recipe: dict) -> list[tuple[int, list[int]]]:
+    return [(st["id"], [i["id"] for i in st["ingredients"]]) for st in recipe["steps"]]
+
+
+async def test_servings_update_leaves_every_row_as_it_is(client, tmp_path):
+    from tandoor_mcp.snapshots import SnapshotStore
+
+    before, store = await _set_up(client, uuid.uuid4().hex[:6]), SnapshotStore(tmp_path)
+    plan = await _update(client, before["id"], store, lambda draft: {**draft, "servings": 2})
+    assert plan.warnings == [] and plan.changes["recipe"] == {"servings": [1, 2]} and plan.changes["steps"] == []
+    assert (await _save_plan(client, plan, store)).warnings == []
+    assert (await client.recipe(before["id"]))["steps"] == before["steps"]
+    # The amount is still the exact third, not the 0.3333 a GET shows.
+    await client.add_to_shopping(before["id"], 9_000)
+    [flour] = [float(e["amount"]) for e in await client.shopping_entries()
+               if e["list_recipe_data"]["recipe"] == before["id"] and e["food"]["name"].startswith("Testmehl")]
+    assert flour == pytest.approx(1_500, abs=0.01)
+
+
+async def test_edited_rows_keep_their_ids_and_unmanaged_fields(client, tmp_path):
+    from tandoor_mcp.snapshots import SnapshotStore
+
+    s = uuid.uuid4().hex[:6]
+    before, store = await _set_up(client, s), SnapshotStore(tmp_path)
+
+    def edit(draft):
+        copy, dough, _ = draft["steps"]
+        flour, salt = dough["ingredients"]
+        dough |= {"name": "Hefeteig", "time": 5, "ingredients": [
+            {**salt, "note": "grob"}, {"food": f"Testhefe {s}", "amount": 1}, flour]}
+        copy["factor"] = "3"
+        return {**draft, "keywords": [f"Testneu {s}"], "steps": [dough, {"name": "Vorher", "instruction": " Heizen.  "}, copy]}
+
+    plan = await _update(client, before["id"], store, edit)
+    assert plan.warnings == [] and plan.changes["reordered"]
+    result = await _save_plan(client, plan, store)
+    assert result.warnings == [] and result.created_foods == [f"Testhefe {s}"]
+    after = await client.recipe(before["id"])
+    [(copy, [rice]), (dough, [flour, salt]), _] = _row_ids(before)
+    [(first, [i1, yeast, i3]), (new, []), (third, [i4])] = _row_ids(after)
+    assert (first, i1, i3, third, i4) == (dough, salt, flour, copy, rice) and new not in (copy, dough)
+    step, was = after["steps"][0], before["steps"][1]
+    assert (step["name"], step["time"], step["file"], step["show_ingredients_table"], step["show_as_header"]) == (
+        "Hefeteig", 5, was["file"], False, False)
+    assert [i["original_text"] for i in step["ingredients"]] == ["2 Salz", None, "1/3 g Mehl"]
+    assert after["steps"][1]["show_ingredients_table"] is True and after["steps"][2]["ingredients"][0]["amount"] == 300
+
+
+async def test_row_tandoor_drops_is_reported(client, tmp_path, monkeypatch):
+    from tandoor_mcp.snapshots import SnapshotStore
+
+    before, store = await _set_up(client, uuid.uuid4().hex[:6]), SnapshotStore(tmp_path)
+    plan, update = await _update(client, before["id"], store, lambda draft: {**draft, "servings": 2}), client.update_recipe
+
+    async def with_an_unknown_row(recipe_id, payload):
+        payload["steps"][1]["ingredients"][0]["id"] = 999_999_999
+        return await update(recipe_id, payload)
+
+    monkeypatch.setattr(client, "update_recipe", with_an_unknown_row)
+    result = await _save_plan(client, plan, store)
+    assert len(result.warnings) == 1 and "Teig" in result.warnings[0] and result.snapshot_id in result.warnings[0]

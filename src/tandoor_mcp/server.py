@@ -145,7 +145,8 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
 
         Mit recipe_id wird das bestehende Rezept geändert statt ein neues angelegt (draft vorher mit get_recipe
         holen). Dann kommt changes dazu: was sich gegenüber dem Stand in Tandoor ändern würde — dem Nutzer knapp
-        zeigen, bevor gespeichert wird.
+        zeigen, bevor gespeichert wird. Alles andere bleibt, auch was der draft nicht enthält (Dateianhänge,
+        ausgeblendete Zutatentabellen); was doch verloren geht, steht unter warnings.
 
         draft: {"name", "servings", "description"?, "servings_text"?, "working_time"?, "waiting_time"?,
         "keywords"?, "is_base_recipe"?, "steps": [ {"name"?, "instruction"?, "time"?, "ingredients": [{"food",
@@ -158,7 +159,8 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
         """Den geprüften Plan in Tandoor anlegen bzw. das Rezept ändern oder wiederherstellen. decisions: je
         Schlüssel eines unsicheren Punkts {"use": <id>}, {"create": true}, {"rename": "<Name>"} oder
         {"abort": true}. Für den Rezeptnamen ("recipe_name") nur rename oder abort. Neue Einheiten nur mit
-        {"create": true}. Beim Ändern wird vorher ein Snapshot des alten Stands gespeichert (snapshot_id)."""
+        {"create": true}. Beim Ändern wird vorher ein Snapshot des alten Stands gespeichert (snapshot_id). Alle
+        warnings dem Nutzer nennen, z. B. wenn Tandoor etwas anders gespeichert hat als geplant."""
         try:
             plan = plans.get(plan_id)
         except KeyError as e:

@@ -10,10 +10,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Literal
 
-from tandoor_mcp.diff import diff_recipe, is_empty
+from tandoor_mcp.diff import diff_recipe, is_empty, removed_steps
 from tandoor_mcp.draft import BASE_KEYWORD, BaseRecipeStepIn, Draft
 from tandoor_mcp.matching import DraftMatches, KeywordMatches, Named, PlanItem, Stored, match_keywords
 from tandoor_mcp.normalize import normalize
+from tandoor_mcp.pairing import Pairs, keep_rows, pair_steps
 from tandoor_mcp.recipe import (NotCopyable, NotEditable, Recipe, Step, copy_step, draft_recipe, keyword_names,
                                  parse_recipe)
 from tandoor_mcp.tandoor import TandoorClient, TandoorNotFound
@@ -36,6 +37,7 @@ class Plan:
     kind: PlanKind = "create"
     recipe_id: int | None = None
     target: Recipe | None = None  # the recipe to update, as it was in Tandoor at plan time
+    pairs: Pairs = field(default_factory=dict)  # which steps of the draft are which of the target
     changes: dict | None = None
     warnings: list[str] = field(default_factory=list)
 
@@ -87,20 +89,21 @@ async def _check_target(plan: Plan, copies: dict[int, Step], client: TandoorClie
         if not draft.is_base_recipe:
             problems.append(f"Das Schlagwort „{BASE_KEYWORD}“ kann nicht entfernt werden, solange diese Rezepte es "
                             f"kopieren: {listed}")
-    for step in target.steps:
-        if step.has_file:
-            plan.warnings.append(f"Schritt „{step.name or '(ohne Namen)'}“ hat einen Dateianhang, der beim "
-                                 f"Speichern verloren geht.")
 
     # With a base reference in error there is nothing sensible to diff.
     if all(i in copies for i, s in enumerate(draft.steps) if isinstance(s, BaseRecipeStepIn)):
+        new = draft_recipe(draft, draft.name, plan.keywords.keywords, copies, plan.matches.planned)
         try:
-            plan.changes = diff_recipe(target, draft_recipe(draft, draft.name, plan.keywords.keywords, copies,
-                                                             plan.matches.planned))
-            if is_empty(plan.changes):
-                plan.warnings.append(NO_CHANGES)
+            plan.pairs = pair_steps(target, new)
+            new = keep_rows(target, new, plan.pairs)
+            plan.changes = diff_recipe(target, new)
         except NotEditable as e:
             problems.append(str(e))
+        else:
+            if is_empty(plan.changes):
+                plan.warnings.append(NO_CHANGES)
+            plan.warnings += [f"„{label}“ wird entfernt; der Dateianhang „{step.file['name']}“ geht dabei verloren."
+                              for label, step in removed_steps(target, new) if step.file]
     if problems:
         plan.items.append(PlanItem("recipe", "recipe", target.name, "error", message="; ".join(problems)))
 

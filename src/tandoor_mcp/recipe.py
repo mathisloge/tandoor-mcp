@@ -1,7 +1,8 @@
 """Tandoor's recipe format. The only module that reads or builds recipe, step and ingredient JSON.
 
 parse_recipe turns what Tandoor returns into a Recipe, draft_recipe does the same for a draft, and a Recipe turns
-into a payload, back into a draft, or into a read-only view.
+into a payload, back into a draft, or into a read-only view. A step or ingredient with an id is a row Tandoor has;
+one without is new.
 
 A base recipe goes into a combination as a copy: a plain step with its ingredients × factor. Tandoor's own
 step_recipe has no factor and the shopping list would add the embedded recipe once, scaled like the parent (see
@@ -9,9 +10,9 @@ TandoorRecipes/recipes#4437). The link line on top of the instructions is the ma
 """
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import Callable
+from typing import Any, Callable
 
 from pydantic import ValidationError
 
@@ -21,6 +22,9 @@ from tandoor_mcp.normalize import format_factor, normalize, parse_amount, parse_
 from tandoor_mcp.tandoor import TandoorClient, TandoorNotFound
 
 _LINK = re.compile(r"→ \[(?P<name>.+?)\]\(/recipe/(?P<id>\d+)\) × (?P<factor>\d+(?:[.,]\d+)?)")
+
+# The unmanaged fields of a step. The only one of an ingredient is Tandoor's import text, original_text.
+_UNMANAGED = ("show_ingredients_table", "show_as_header", "file")
 
 # (kind, name as the draft has it) -> the stored object, or the one about to be created.
 Lookup = Callable[[Kind, str], Named]
@@ -53,6 +57,19 @@ def _ref(o: Named) -> dict:
     return {"name": o.name} if o.id is None else {"id": o.id, "name": o.name}
 
 
+def text_lines(text: str) -> tuple[str, ...]:
+    """The lines of a text, without what makes no difference to a reader."""
+    return tuple(line.rstrip() for line in text.replace("\r\n", "\n").strip().split("\n")) if text.strip() else ()
+
+
+def _row(row: "Step | Ingredient", order: int, fields: dict, before: dict | None) -> dict:
+    """The payload of a row. A new one needs all fields. An existing one gets only those that differ from `before`:
+    Tandoor keeps the others as they are, an amount for example with more decimals than it shows."""
+    if row.id is None:
+        return {**fields, "order": order}
+    return {"id": row.id, "order": order, **{k: v for k, v in fields.items() if before.get(k) != v}}
+
+
 @dataclass(frozen=True)
 class Ingredient:
     food: Named | None
@@ -60,6 +77,8 @@ class Ingredient:
     raw_amount: str | int | float | Decimal | None  # None: "no amount" (always so for a header)
     note: str  # a header's text
     is_header: bool = False
+    id: int | None = None
+    original_text: str = ""  # Tandoor takes it for new rows only
 
     @property
     def amount(self) -> Decimal | None:
@@ -102,15 +121,15 @@ class Ingredient:
         return {"food": self.food.name, "amount": None if amount is None else str(amount),
                 "unit": None if self.unit is None else self.unit.name, "note": self.note, "is_header": False}
 
-    def _payload(self, order: int) -> dict:
+    def _fields(self) -> dict:
         return {
             "food": None if self.food is None else _ref(self.food),
             "unit": None if self.unit is None else _ref(self.unit),
             "amount": "0" if self.raw_amount is None else str(self.raw_amount),
             "note": self.note,
-            "order": order,
             "is_header": self.is_header,
             "no_amount": self.raw_amount is None and not self.is_header,
+            **({"original_text": self.original_text} if self.original_text else {}),
         }
 
 
@@ -121,7 +140,19 @@ class Step:
     time: int
     ingredients: tuple[Ingredient, ...]
     step_recipe: int | None = None  # a recipe embedded Tandoor's own way, which the connector cannot change
-    has_file: bool = False
+    id: int | None = None
+    unmanaged: dict[str, Any] = field(default_factory=dict)  # a missing one is left to Tandoor
+
+    @property
+    def file(self) -> dict | None:
+        """{"id", "name"} of the attached file."""
+        return self.unmanaged.get("file")
+
+    @property
+    def body(self) -> tuple[str, ...]:
+        """The lines of the instruction, without the link line of a copy."""
+        lines = text_lines(self.instruction)
+        return lines if self.link is None else lines[1:]
 
     @property
     def link(self) -> Link | None:
@@ -139,16 +170,22 @@ class Step:
         return {"name": self.name, "instruction": self.instruction, "time": self.time,
                 "ingredients": [i._draft(label) for i in self.ingredients]}
 
-    def _payload(self, order: int) -> dict:
-        return {"name": self.name, "instruction": self.instruction, "time": self.time, "order": order,
-                "ingredients": [ing._payload(i) for i, ing in enumerate(self.ingredients)],
-                "step_recipe": None, "show_ingredients_table": True}
+    def _fields(self) -> dict:
+        return {"name": self.name, "instruction": self.instruction, "time": self.time,
+                "step_recipe": self.step_recipe, **self.unmanaged}
+
+    def _payload(self, order: int, rows: "dict[int, Step]") -> dict:
+        before = rows[self.id] if self.id is not None else None
+        ingredients = {i.id: i._fields() for i in before.ingredients} if before else {}
+        return {**_row(self, order, self._fields(), before and before._fields()),
+                "ingredients": [_row(ing, i, ing._fields(), ingredients.get(ing.id))
+                                for i, ing in enumerate(self.ingredients)]}
 
 
 @dataclass(frozen=True)
 class Recipe:
     """Steps and ingredients are in their display order."""
-    id: int | None  # None, like updated_at, for a recipe that comes from a draft
+    id: int | None  # None, like updated_at and the ids of its rows, for a recipe that comes from a draft
     updated_at: str | None
     name: str
     description: str
@@ -188,15 +225,17 @@ class Recipe:
         return self._draft({})[0]
 
     def create_payload(self) -> dict:
-        return {**self.update_payload(), "internal": True}
+        return {**self._payload({}), "internal": True}
 
-    def update_payload(self) -> dict:
-        """For a recipe built by draft_recipe. A parsed one would lose what drafts do not carry (files, step_recipe,
-        whether a step shows its ingredients table)."""
+    def update_payload(self, current: "Recipe") -> dict:
+        """For a recipe that keep_rows fitted to `current`, the state in Tandoor."""
+        return self._payload({s.id: s for s in current.steps})
+
+    def _payload(self, rows: dict[int, Step]) -> dict:
         return {"name": self.name, "description": self.description, "servings": self.servings,
                 "servings_text": self.servings_text, "working_time": self.working_time,
                 "waiting_time": self.waiting_time, "keywords": [_ref(k) for k in self.keywords],
-                "steps": [s._payload(i) for i, s in enumerate(self.steps)]}
+                "steps": [s._payload(i, rows) for i, s in enumerate(self.steps)]}
 
     def _draft(self, linked: "dict[int, Recipe | None]") -> tuple[dict, list[str]]:
         """`linked`: link-line recipe id -> that recipe, None if deleted. Empty: follow no links."""
@@ -262,13 +301,18 @@ def _parse_ingredient(raw: dict) -> Ingredient:
         raw_amount=None if is_header or raw.get("no_amount") else raw.get("amount") or 0,
         note=raw.get("note") or "",
         is_header=is_header,
+        id=raw.get("id"),
+        original_text=raw.get("original_text") or "",
     )
 
 
 def _parse_step(raw: dict) -> Step:
+    unmanaged = {name: raw[name] for name in _UNMANAGED if name in raw}
+    if file := unmanaged.get("file"):
+        unmanaged["file"] = {"id": file["id"], "name": file["name"]}
     return Step(raw.get("name") or "", raw.get("instruction") or "", raw.get("time") or 0,
                 tuple(_parse_ingredient(i) for i in _ordered(raw.get("ingredients"))),
-                raw.get("step_recipe"), bool(raw.get("file")))
+                raw.get("step_recipe"), raw.get("id"), unmanaged)
 
 
 def parse_recipe(raw: dict) -> Recipe:
@@ -309,8 +353,9 @@ def copy_step(step: BaseRecipeStepIn, base: Recipe, current: Current = lambda ki
                 scaled = ing._times(step.factor)
             except NotEditable as e:
                 raise NotCopyable(f"Grundrezept „{base.name}“ kann nicht kopiert werden: {e}") from None
-            ingredients.append(replace(scaled, food=ing.food and current("food", ing.food),
-                                       unit=ing.unit and current("unit", ing.unit)))
+            ingredients.append(Ingredient(ing.food and current("food", ing.food),
+                                          ing.unit and current("unit", ing.unit),
+                                          scaled.raw_amount, ing.note, ing.is_header))
     return Step(name=(step.name or base.name) + _factor_suffix(step.factor),
                 instruction="\n\n".join(t for t in texts if t),
                 time=sum(s.time for s in base.steps),

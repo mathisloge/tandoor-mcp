@@ -7,12 +7,15 @@ import pytest
 from fake_client import FakeClient
 from recipe_fixtures import BOLOGNESE, LASAGNE
 from tandoor_mcp.draft import Draft
+from tandoor_mcp.matching import Use
 from tandoor_mcp.planner import build_plan
 from tandoor_mcp.recipe import editable_draft, parse_recipe
 from tandoor_mcp.saver import SaveError, save_plan
 from tandoor_mcp.snapshots import SnapshotStore
+from tandoor_mcp.tandoor import TandoorError
 
 URL = "https://cook.example.com"
+UNKNOWN_ID = 999_999_999
 
 
 @pytest.fixture
@@ -103,7 +106,6 @@ async def test_patch_failure_names_snapshot(client, store):
 
 async def test_food_creation_failure_leaves_recipe_untouched(client, store, monkeypatch):
     async def refuse(name, plural):
-        from tandoor_mcp.tandoor import TandoorError
         raise TandoorError("Tandoor POST /api/food/: HTTP 500")
 
     monkeypatch.setattr(client, "create_food", refuse)
@@ -138,7 +140,7 @@ async def test_restore_writes_snapshot_literally(client, store):
     assert plan.changes["recipe"] == {"servings": [6, 4]} and plan.changes["steps"] == []
     await save_plan(plan, {}, client, URL, store)
     assert client.recipes[40]["servings"] == 4
-    assert client.payloads[-1]["steps"][0]["ingredients"][0]["amount"] == "1000"  # old copy, not refreshed
+    assert client.recipes[40]["steps"][0]["ingredients"][0]["amount"] == "1000"  # old copy, not refreshed
 
 
 async def test_restore_snapshots_current_state_first(client, store):
@@ -177,3 +179,153 @@ async def test_snapshot_is_the_whole_old_recipe(client, store):
     before = await client.recipe(40)
     result = await save_plan(await _plan(client, servings=6), {}, client, URL, store)
     assert store.load(40, result.snapshot_id)["recipe"] == before
+
+
+# --- rows are updated in place -----------------------------------------------------------------------------------
+
+def _layered(client) -> dict:
+    """Lasagne's plain step as someone set it up in Tandoor: with a file, no ingredients table and no header."""
+    step = client.recipes[40]["steps"][1]
+    step |= {"file": client.add_file("skizze.pdf"), "show_ingredients_table": False, "show_as_header": False}
+    step["ingredients"][0] |= {"original_text": "250 g Platten", "amount": 1 / 3}
+    return step
+
+
+async def test_servings_update_leaves_every_row_as_it_is(client, store):
+    _layered(client)
+    before = await client.recipe(40)
+    plan = await _plan(client, servings=6)
+    assert plan.warnings == []
+    result = await save_plan(plan, {}, client, URL, store)
+    assert (await client.recipe(40))["steps"] == before["steps"] and result.warnings == []
+    assert client.recipes[40]["steps"][1]["ingredients"][0]["amount"] == 1 / 3  # not the rounded one a GET shows
+
+
+def _ids(recipe) -> list[tuple[int, list[int]]]:
+    return [(s["id"], [i["id"] for i in s["ingredients"]]) for s in recipe["steps"]]
+
+
+async def test_edited_rows_keep_their_ids_and_unmanaged_fields(client, store):
+    _layered(client)
+    before = await client.recipe(40)
+    plan = await _plan(client, steps=[
+        {"name": "Vorbereiten", "ingredients": [{"food": "Mehl", "amount": 5, "unit": "g"}]},
+        {"name": "schichten", "instruction": "Anders schichten.", "time": 5, "ingredients": [
+            {"food": "Zwiebel", "amount": 1}, {"food": "Lasagneplatten", "amount": 300, "unit": "g", "note": "dünn"}]},
+        {"base_recipe": {"id": 12}, "factor": 3}])
+    result = await save_plan(plan, {}, client, URL, store)
+    after = await client.recipe(40)
+    [(copy_id, [meat]), (layers, [sheets])] = _ids(before)
+    [(new, _), (second, [onion, kept]), (third, copied)] = _ids(after)
+    assert (second, kept, third, copied) == (layers, sheets, copy_id, [meat])
+    assert new not in (copy_id, layers) and onion not in (meat, sheets) and result.warnings == []
+    step = after["steps"][1]
+    assert (step["file"]["name"], step["show_ingredients_table"], step["show_as_header"]) == ("skizze.pdf", False, False)
+    assert step["ingredients"][1] | {"amount": 300.0, "note": "dünn", "original_text": "250 g Platten"} == step["ingredients"][1]
+    assert after["steps"][0]["show_ingredients_table"] is True and after["steps"][2]["ingredients"][0]["amount"] == 1500
+
+
+async def test_ingredient_moved_to_another_step_becomes_a_new_row_there(client, store):
+    client.recipes[40]["steps"].append(client._add_row("step", client.recipes[40]["steps"][1], {
+        "id": 960, "name": "Backen", "order": 2, "ingredients": []}))
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(40)), client)
+    draft["steps"][2]["ingredients"] = [draft["steps"][1]["ingredients"].pop()]
+    plan = await _plan(client, steps=draft["steps"])
+    assert [s["ingredients"] for s in plan.changes["steps"]] == [["− 250 g Lasagneplatten"], ["+ 250 g Lasagneplatten"]]
+    assert (await save_plan(plan, {}, client, URL, store)).warnings == []
+
+
+async def _with_an_update_that(client, store, change, **changes):
+    """Saves while Tandoor silently does something else."""
+    plan, update = await _plan(client, **changes), client.update_recipe
+
+    async def update_recipe(recipe_id, payload):
+        change(payload)
+        return await update(recipe_id, payload)
+
+    client.update_recipe = update_recipe
+    return await save_plan(plan, {}, client, URL, store)
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p["steps"][1]["ingredients"][0].update(id=None),
+    lambda p: p["steps"][1]["ingredients"][1]["food"].update(id=UNKNOWN_ID),
+    lambda p: p["steps"][1]["ingredients"][0].update(amount="251"),
+    lambda p: p["steps"][1].update(show_as_header=False),
+    lambda p: p["steps"][1].update(name="Anders"),
+], ids=["row dropped", "food ignored", "amount", "unmanaged field", "name"])
+async def test_what_tandoor_saved_differently_is_a_warning_naming_the_snapshot(client, store, change):
+    client.recipes[40]["steps"][1]["ingredients"].append(client._add_row(
+        "ingredient", client.recipes[40]["steps"][1]["ingredients"][0], {"id": 990, "food": {
+            "id": client.food("Mehl").id, "name": "Mehl"}, "order": 1}))
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(40)), client)
+    draft["steps"][1]["ingredients"][1]["food"] = "mehl"  # near-duplicate: same row, other food
+    client.add("food", "mehl")
+    result = await _with_an_update_that(client, store, change, steps=draft["steps"])
+    [warning] = result.warnings
+    assert "Schichten" in warning and result.snapshot_id in warning
+
+
+async def test_dropped_step_and_keyword_are_noticed(client, store):
+    def drop(payload):
+        payload["steps"][0]["id"] = None
+        payload["keywords"][0]["id"] = UNKNOWN_ID
+
+    [warning] = (await _with_an_update_that(client, store, drop, servings=6)).warnings
+    assert "Schlagwörter" in warning and "Schritte" in warning
+
+
+async def test_unreadable_answer_after_the_save_is_only_a_warning(client, store):
+    async def update_recipe(recipe_id, payload):
+        return None
+
+    plan = await _plan(client, servings=6)
+    client.update_recipe = update_recipe
+    result = await save_plan(plan, {}, client, URL, store)
+    assert result.snapshot_id in result.warnings[0]
+
+
+async def test_edit_while_foods_were_created_is_refused(client, store):
+    plan, create = await _plan(client, steps=[{"ingredients": [{"food": "Yuzukosho", "amount": 1}]}]), client.create_food
+
+    async def create_food(name, plural):
+        client.recipes[40]["steps"][1]["file"] = client.add_file("neu.pdf")
+        return await create(name, plural)
+
+    client.create_food = create_food
+    with pytest.raises(SaveError, match="inzwischen geändert.*Bereits angelegt.*Yuzukosho"):
+        await save_plan(plan, {}, client, URL, store)
+    assert _updates(client) == []
+
+
+async def test_failed_second_read_says_nothing_was_changed(client, store, monkeypatch):
+    plan, create = await _plan(client, steps=[{"ingredients": [{"food": "Yuzukosho", "amount": 1}]}]), client.create_food
+
+    async def unreachable(recipe_id):
+        raise TandoorError("Tandoor nicht erreichbar")
+
+    async def create_food(name, plural):
+        client.recipe = unreachable
+        return await create(name, plural)
+
+    client.create_food = create_food
+    with pytest.raises(SaveError, match="nicht geändert.*Yuzukosho"):
+        await save_plan(plan, {}, client, URL, store)
+    assert _updates(client) == []
+
+
+async def test_decision_does_not_change_which_step_is_which(client, store):
+    """The renamed step pairs by its ingredients. A decision that gives them other names must not undo that, or the
+    file would be lost without having been announced."""
+    step = _layered(client)
+    step["ingredients"] = [client._add_row("ingredient", step["ingredients"][0], {
+        "id": 991 + n, "food": {"id": client.food(food).id, "name": food}, "order": n})
+        for n, food in enumerate(("Mehl", "Milch"))]
+    step["instruction"] = ""
+    plan = await _plan(client, steps=[{"name": "Teig", "ingredients": [
+        {"food": "Mehl", "amount": "0,3333", "unit": "g"}, {"food": "Milch", "amount": "0,3333", "unit": "g"}]}])
+    assert plan.warnings == []
+    decisions = {i.key: Use(use=client.food("Zwiebel").id) for i in plan.items if i.kind == "food"}
+    result = await save_plan(plan, decisions, client, URL, store)
+    [after] = (await client.recipe(40))["steps"]
+    assert after["id"] == 950 and after["file"]["name"] == "skizze.pdf" and result.warnings == []

@@ -33,7 +33,7 @@ def drafted(draft: Draft, base: dict = BASE) -> Recipe:
 def copy_json(factor="2", name=None, base=BASE, order=0) -> dict:
     """A copy of `base` as a step in Tandoor."""
     draft = Draft(name="x", steps=[{"base_recipe": {"id": base["id"]}, "factor": factor, "name": name}])
-    return {**drafted(draft, base).update_payload()["steps"][0], "order": order, "id": 900 + order}
+    return {**drafted(draft, base).create_payload()["steps"][0], "order": order, "id": 900 + order}
 
 
 LASAGNE = {

@@ -3,11 +3,12 @@
 import asyncio
 from dataclasses import dataclass, field
 
-from tandoor_mcp.diff import diff_recipe, is_empty, summarize
+from tandoor_mcp.diff import deviations, diff_recipe, is_empty, summarize
 from tandoor_mcp.draft import BaseRecipeStepIn
 from tandoor_mcp.matching import Abort, Decision, MatchError, Named, Rename, Resolution, Stored
+from tandoor_mcp.pairing import keep_rows
 from tandoor_mcp.planner import Plan
-from tandoor_mcp.recipe import NotCopyable, NotEditable, Recipe, Step, copy_step, draft_recipe, parse_recipe
+from tandoor_mcp.recipe import NotCopyable, Recipe, Step, copy_step, draft_recipe, parse_recipe
 from tandoor_mcp.snapshots import SnapshotStore
 from tandoor_mcp.tandoor import TandoorClient, TandoorError, TandoorNotFound
 
@@ -93,13 +94,15 @@ async def save_plan(plan: Plan, decisions: dict[str, Decision], client: TandoorC
         raise SaveError(str(e)) from None
     if await client.recipe_name_exists(name, exclude_id=plan.recipe_id):
         raise SaveError(f"Ein Rezept „{name}“ gibt es schon — anders benennen oder abbrechen")
+    snapshot_id, warnings = None, list(matched.warnings)
     if plan.kind == "create":
-        recipe_id, snapshot_id = await _create(plan, name, resolved, matched.keywords, client), None
+        recipe_id = await _create(plan, name, resolved, matched.keywords, client)
     else:
         recipe_id = plan.recipe_id
-        snapshot_id = await _update(plan, name, resolved, matched.keywords, client, snapshots)
+        snapshot_id, deviating = await _update(plan, name, resolved, matched.keywords, client, snapshots)
+        warnings += deviating
     return SaveResult(recipe_id, f"{public_url.rstrip('/')}/recipe/{recipe_id}", resolved.created_foods,
-                      resolved.created_units, matched.warnings, snapshot_id)
+                      resolved.created_units, warnings, snapshot_id)
 
 
 async def _create(plan: Plan, name: str, resolved: Resolution, keywords: list[Named], client: TandoorClient) -> int:
@@ -120,29 +123,43 @@ async def _create(plan: Plan, name: str, resolved: Resolution, keywords: list[Na
         raise SaveError(f"Speichern in Tandoor fehlgeschlagen: {e}.{note}") from None
 
 
-def _differ(planned: Recipe, current: Recipe) -> bool:
-    try:
-        return not is_empty(diff_recipe(planned, current))
-    except NotEditable:  # the plan's side was fine, or there would be no plan to save
-        return True
-
-
-async def _update(plan: Plan, name: str, resolved: Resolution, keywords: list[Named], client: TandoorClient,
-                  snapshots: SnapshotStore) -> str:
-    """Returns the id of the snapshot taken before."""
+async def _read_unchanged(plan: Plan, client: TandoorClient) -> dict:
+    """The recipe as it is in Tandoor. SaveError unless that is still the one planned against: then the ids are right,
+    and the PATCH can only overwrite what the user saw in the changes."""
     try:
         current_json = await client.recipe(plan.recipe_id)
     except TandoorNotFound:
         raise SaveError(f"„{plan.target.name}“ wurde inzwischen gelöscht — nichts gespeichert") from None
     current = parse_recipe(current_json)
-    # updated_at alone misses edits made through Tandoor's ingredient endpoints, which never touch the recipe row;
-    # comparing the content as well means the PATCH can only overwrite what the user saw in the diff.
-    stamp = plan.target.updated_at
-    if not stamp or current.updated_at != stamp or _differ(plan.target, current):
+    # updated_at alone misses edits made through Tandoor's ingredient endpoints, which never touch the recipe row.
+    if not current.updated_at or current != plan.target:
         raise SaveError(f"„{current.name}“ wurde inzwischen geändert — bitte neu planen")
+    return current_json
+
+
+def _check_saved(intended: Recipe, answer: dict, snapshot_id: str) -> list[str]:
+    """A warning if Tandoor, which skips what it does not know without an error, saved something else."""
+    try:
+        wrong = deviations(intended, parse_recipe(answer))
+    except Exception:  # the recipe is saved: whatever is wrong with the answer must not look like a failed save
+        wrong = ["die Antwort von Tandoor war nicht lesbar"]
+    if not wrong:
+        return []
+    return [f"Tandoor hat nicht alles so gespeichert wie geplant ({', '.join(wrong)}). Bitte das Rezept prüfen; der "
+            f"alte Stand liegt in Snapshot {snapshot_id}, restore_recipe holt ihn zurück."]
+
+
+async def _update(plan: Plan, name: str, resolved: Resolution, keywords: list[Named], client: TandoorClient,
+                  snapshots: SnapshotStore) -> tuple[str, list[str]]:
+    """Returns the id of the snapshot taken before, and warnings."""
+    current_json = await _read_unchanged(plan, client)
+    current = plan.target
     copies = await _fresh_copies(plan, resolved, client)
 
-    changes = diff_recipe(current, draft_recipe(plan.draft, name, keywords, copies, resolved.get))
+    def new() -> Recipe:
+        return keep_rows(current, draft_recipe(plan.draft, name, keywords, copies, resolved.get), plan.pairs)
+
+    changes = diff_recipe(current, new())
     if is_empty(changes):
         raise SaveError("Keine Änderungen gegenüber dem Stand in Tandoor — nichts gespeichert")
     try:
@@ -152,13 +169,16 @@ async def _update(plan: Plan, name: str, resolved: Resolution, keywords: list[Na
 
     try:
         await resolved.create(client)
+        await _read_unchanged(plan, client)  # again: until here someone could still have edited it
     except TandoorError as e:
         raise SaveError(f"Speichern in Tandoor fehlgeschlagen: {e}. Das Rezept wurde nicht geändert."
                         f"{_created_note(resolved)}") from None
-    recipe = draft_recipe(plan.draft, name, keywords, copies, resolved.get)
+    except SaveError as e:
+        raise SaveError(f"{e}.{_created_note(resolved)}") from None
+    intended = new()  # now with the ids of what was created
     try:
-        await client.update_recipe(plan.recipe_id, recipe.update_payload())
+        answer = await client.update_recipe(plan.recipe_id, intended.update_payload(current))
     except TandoorError as e:
         raise SaveError(f"Speichern in Tandoor fehlgeschlagen: {e}. Das Rezept kann unvollständig sein. Der alte Stand "
                         f"liegt in Snapshot {snapshot_id}; restore_recipe holt ihn zurück.{_created_note(resolved)}") from None
-    return snapshot_id
+    return snapshot_id, _check_saved(intended, answer, snapshot_id)
