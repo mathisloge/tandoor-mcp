@@ -192,8 +192,9 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
         (in changes: file) und Anzeige-Einstellungen (show_ingredients_table: Zutatentabelle, show_as_header:
         Überschrift); Freigaben, Nährwerte, Bild u. Ä. bleiben, wie sie sind. Was sich nicht zurückholen lässt, steht
         unter warnings. Lebensmittel, Einheiten und Schlagwörter, die inzwischen anders heißen, werden wiedererkannt.
-        Unter unsure können Punkte stehen, etwa wenn ein Lebensmittel inzwischen gelöscht wurde: wie bei plan_recipe mit dem Nutzer klären. Erst nach Zustimmung des Nutzers save_recipe mit plan_id und
-        den Entscheidungen aufrufen ({} ohne unsichere Punkte); dabei wird der aktuelle Stand vorher selbst gesichert."""
+        Unter unsure können Punkte stehen, etwa wenn ein Lebensmittel inzwischen gelöscht wurde: wie bei plan_recipe
+        mit dem Nutzer klären. Erst nach Zustimmung des Nutzers save_recipe mit plan_id und den Entscheidungen
+        aufrufen ({} ohne unsichere Punkte); dabei wird der aktuelle Stand vorher selbst gesichert."""
         try:
             snapshot = snapshots.load(recipe_id, snapshot_id)
         except KeyError as e:

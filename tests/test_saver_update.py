@@ -590,3 +590,11 @@ async def test_file_on_a_completely_rewritten_step_is_mentioned(client):
     assert (await _plan(client, steps=draft["steps"])).warnings == []
     client.recipes[40]["steps"][1] |= {"instruction": "", "ingredients": []}  # nothing but the file before
     assert (await _plan(client, steps=draft["steps"])).warnings == []
+
+
+async def test_a_completely_rewritten_step_without_a_file_needs_no_warning(client):
+    _layered(client)
+    client.recipes[40]["steps"][1]["file"] = None
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(40)), client)
+    draft["steps"][1] |= {"instruction": "Salat waschen.", "ingredients": [{"food": "Zwiebel", "amount": 1}]}
+    assert (await _plan(client, steps=draft["steps"])).warnings == []

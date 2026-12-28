@@ -14,7 +14,8 @@ from tandoor_mcp.normalize import normalize
 from tandoor_mcp.recipe import Ingredient, Recipe, Step, text_lines
 
 # From here on a step under another name counts as renamed, not as another step.
-_RENAMED = 0.6
+# Just over half: losing a file costs more than keeping it on a changed step, and only half is often a shared phrase.
+_RENAMED = 0.51
 _SHOWN_DECIMALS = Decimal("0.0001")  # Tandoor stores more than it shows
 
 Pairs = dict[int, int]  # position in the new version -> position in Tandoor; each at most once

@@ -112,7 +112,7 @@ async def _check_target(plan: Plan, copies: dict[int, Step], client: TandoorClie
                               for label, step in removed_steps(target, new) if step.file]
             if plan.snapshot is None:
                 plan.warnings += [f"Der Dateianhang „{step.file['name']}“ bleibt an „{step.name or 'Schritt ohne Namen'}“, "
-                                  f"obwohl der Schritt jetzt etwas ganz anderes enthält."
+                                  f"obwohl sich der Schritt stark ändert; bitte prüfen, ob er noch passt."
                                   for step in rewritten_steps(target, new) if step.file]
             elif lost := _lost_texts(plan.snapshot, new):
                 plan.warnings.append(f"Der Importtext von {lost} Zutat{'en' if lost > 1 else ''} "

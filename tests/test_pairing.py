@@ -146,3 +146,14 @@ def test_header_keeps_a_food_nobody_sees():
     current = replace(current, steps=(replace(current.steps[0], ingredients=(header,)),))
     [step] = _fit(current, {"name": "Teig", "ingredients": [{"food": "Für oben", "is_header": True}]}).steps
     assert step.ingredients == (replace(header, note="Für oben"),)
+
+
+def test_step_renamed_with_a_new_instruction_keeps_its_row():
+    def dough(name: str, instruction: str) -> Recipe:
+        foods = [ingredient_json(food, 100, order=i) for i, food in enumerate(("Mehl", "Butter", "Zucker"))]
+        return parse_recipe({"id": 1, "name": "Kuchen", "servings": 1, "steps": [
+            {"id": 7, "name": name, "instruction": instruction, "ingredients": foods}]})
+
+    before = dough("Teig", "Alles kurz verkneten und kalt stellen.")
+    after = dough("Mürbeteig", "Mehl mit Butter zerreiben, dann rasch zusammendrücken und ruhen lassen.")
+    assert pair_steps(before, after) == {0: 0}
