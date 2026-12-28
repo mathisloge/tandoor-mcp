@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ./run-tests.sh
+      - name: Image builds and imports
+        run: |
+          docker build -t tandoor-mcp:ci .
+          docker run --rm tandoor-mcp:ci python -c 'import tandoor_mcp.server'
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: ./run-integration.sh
+
+  release:
+    if: github.event_name == 'push'
+    needs: [unit, integration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency: release
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Bump version
+        id: bump
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          code=0
+          uv run --frozen --only-group release cz bump --yes --changelog-to-stdout --git-output-to-stderr \
+            > "$RUNNER_TEMP/notes.md" || code=$?
+          case $code in
+            0) echo "version=$(git describe --tags --exact-match | sed 's/^v//')" >> "$GITHUB_OUTPUT" ;;
+            21) echo "Nothing to release" ;; # only commits without a version effect
+            *) cat "$RUNNER_TEMP/notes.md"; exit "$code" ;;
+          esac
+      - name: Build, tag, publish
+        if: steps.bump.outputs.version
+        env:
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          docker build --pull -t "$IMAGE:$VERSION" -t "$IMAGE:latest" .
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # A tag must never exist without its image, so the image goes first.
+          docker push "$IMAGE:$VERSION"
+          docker push "$IMAGE:latest"
+          git push --atomic origin HEAD:main "v$VERSION"
+          gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
