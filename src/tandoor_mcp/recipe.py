@@ -9,9 +9,11 @@ TandoorRecipes/recipes#4437). The link line on top of the instructions is the ma
 """
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Callable, Literal
+
+from pydantic import ValidationError
 
 from tandoor_mcp.draft import BASE_KEYWORD, BaseRecipeStepIn, Draft, StepIn
 from tandoor_mcp.normalize import format_factor, normalize, parse_amount, parse_factor, scale
@@ -47,14 +49,20 @@ class Ingredient:
     food: str | None
     unit: str | None
     raw_amount: str | int | float | Decimal | None  # None: "no amount" (always so for a header)
-    note: str | None  # a header's text; None only for a header that Tandoor holds without one
+    note: str  # a header's text
     is_header: bool = False
 
     @property
     def amount(self) -> Decimal | None:
-        """Raises ValueError for an amount no draft could hold (negative, huge). Checked here and not while
+        """Raises NotEditable for an amount no draft could hold (negative, huge). Checked here and not while
         parsing, so that one such ingredient does not make every listing containing its recipe fail."""
-        return None if self.raw_amount is None else parse_amount(str(self.raw_amount))
+        if self.raw_amount is None:
+            return None
+        try:
+            return parse_amount(str(self.raw_amount))
+        except ValueError as e:
+            food = "einer Zutat ohne Lebensmittel" if self.food is None else f"„{self.food}“"
+            raise NotEditable(f"Die Menge von {food} lässt sich nicht verwenden ({e})") from None
 
     def readable(self) -> str:
         if self.is_header:
@@ -67,9 +75,16 @@ class Ingredient:
             parts.append(f"({self.note})")
         return " ".join(parts)
 
+    def _times(self, factor: Decimal) -> "Ingredient":
+        if (amount := self.amount) is None:
+            return self
+        scaled = replace(self, raw_amount=scale(amount, factor))
+        scaled.amount  # raises if the factor made it too large
+        return scaled
+
     def _draft(self, label: str) -> dict:
         if self.is_header:
-            if not self.note:
+            if not self.note.strip():
                 raise NotEditable(f"{label} hat eine Zwischenüberschrift ohne Text")
             return {"food": self.note, "amount": None, "unit": None, "note": "", "is_header": True}
         if self.food is None:
@@ -104,9 +119,14 @@ class Step:
     @property
     def link(self) -> Link | None:
         """Set if the step is a copy of a base recipe."""
-        if m := _LINK.fullmatch(self.instruction.split("\n", 1)[0].strip()):
-            return Link(m["name"], int(m["id"]), parse_factor(m["factor"]))
-        return None
+        m = _LINK.fullmatch(self.instruction.split("\n", 1)[0].strip())
+        if m is None:
+            return None
+        try:
+            factor = parse_factor(m["factor"])
+        except ValueError:
+            return None
+        return Link(m["name"], int(m["id"]), factor) if factor > 0 else None
 
     def _draft(self, label: str) -> dict:
         return {"name": self.name, "instruction": self.instruction, "time": self.time,
@@ -159,6 +179,8 @@ class Recipe:
         return {**self.update_payload(), "internal": True}
 
     def update_payload(self) -> dict:
+        """For a recipe built by draft_recipe. A parsed one would lose what drafts do not carry (files, step_recipe,
+        whether a step shows its ingredients table)."""
         return {"name": self.name, "description": self.description, "servings": self.servings,
                 "servings_text": self.servings_text, "working_time": self.working_time,
                 "waiting_time": self.waiting_time, "keywords": [{"name": k} for k in self.keywords],
@@ -166,6 +188,8 @@ class Recipe:
 
     def _draft(self, linked: "dict[int, Recipe | None]") -> tuple[dict, list[str]]:
         """`linked`: link-line recipe id -> that recipe, None if deleted. Empty: follow no links."""
+        if not self.steps:
+            raise NotEditable("Das Rezept hat keine Schritte")
         others = [k for k in self.keywords if not _is_base_keyword(k)]
         warnings: list[str] = []
         steps = []
@@ -208,12 +232,11 @@ def _ordered(rows: list[dict] | None) -> list[dict]:
 
 def _parse_ingredient(raw: dict) -> Ingredient:
     is_header = bool(raw.get("is_header"))
-    note = raw.get("note", "")
     return Ingredient(
         food=raw["food"]["name"] if raw.get("food") else None,
         unit=raw["unit"]["name"] if raw.get("unit") else None,
         raw_amount=None if is_header or raw.get("no_amount") else raw.get("amount") or 0,
-        note=note if is_header else note or "",
+        note=raw.get("note") or "",
         is_header=is_header,
     )
 
@@ -257,9 +280,10 @@ def copy_step(step: BaseRecipeStepIn, base: Recipe) -> Step:
         heading = f"**{base_step.name}**" if base_step.name else ""
         texts.append("\n".join(t for t in (heading, base_step.instruction.strip()) if t))
         for ing in base_step.ingredients:
-            amount = ing.amount
-            ingredients.append(Ingredient(ing.food, ing.unit, None if amount is None else scale(amount, step.factor),
-                                          ing.note or "", ing.is_header))
+            try:
+                ingredients.append(ing._times(step.factor))
+            except NotEditable as e:
+                raise NotCopyable(f"Grundrezept „{base.name}“ kann nicht kopiert werden: {e}") from None
     return Step(name=(step.name or base.name) + _factor_suffix(step.factor),
                 instruction="\n\n".join(t for t in texts if t),
                 time=sum(s.time for s in base.steps),
@@ -319,4 +343,12 @@ async def editable_draft(recipe: Recipe, client: TandoorClient) -> tuple[dict, l
             linked[link.recipe_id] = parse_recipe(await client.recipe(link.recipe_id))
         except TandoorNotFound:
             linked[link.recipe_id] = None
-    return recipe._draft(linked)
+    draft, warnings = recipe._draft(linked)
+    try:
+        Draft(**draft)
+    except ValidationError as e:
+        error = e.errors()[0]
+        field = ".".join(str(part) for part in error["loc"])
+        raise NotEditable("Das Rezept passt nicht in einen Entwurf: " + (f"{field}: " if field else "")
+                          + error["msg"].removeprefix("Value error, ")) from None
+    return draft, warnings

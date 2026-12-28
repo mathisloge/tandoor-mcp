@@ -88,6 +88,13 @@ async def test_get_recipe_not_editable_gives_warning(mcp, fake):
     assert recipe["recipe"]["name"] == "Bolognese" and recipe["recipe"]["steps"][0]["ingredients"] == ["500 g Hackfleisch"]
 
 
+async def test_get_recipe_with_an_unusable_amount_gives_the_reason(mcp, fake):
+    fake.recipes[12]["steps"][0]["ingredients"][0]["amount"] = -1
+    recipe = await _call(mcp, "get_recipe", id=12)
+    assert recipe["draft"] is None and "Hackfleisch" in recipe["warnings"][0]
+    assert recipe["recipe"]["steps"][0]["ingredients"] == ["-1 g Hackfleisch"]
+
+
 async def test_update_via_tools_returns_snapshot_id(mcp, fake):
     draft = (await _call(mcp, "get_recipe", id=12))["draft"]
     plan = await _call(mcp, "plan_recipe", draft={**draft, "servings": 6}, recipe_id=12)

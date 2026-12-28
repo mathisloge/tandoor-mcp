@@ -68,7 +68,7 @@ def _numbered(keys: list[tuple]) -> list[tuple]:
 def _ingredients(ingredients: tuple[Ingredient, ...]) -> tuple[_Ingredient, ...]:
     items = []
     for ing in ingredients:
-        note = (ing.note or "").strip()
+        note = ing.note.strip()
         if ing.is_header:
             items.append((("header", normalize(note)), note, None, "", ""))
         else:

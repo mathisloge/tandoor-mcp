@@ -167,6 +167,13 @@ async def test_content_edit_without_updated_at_bump_is_refused(client, store):
     assert store.history(40) == [] and _updates(client) == []
 
 
+async def test_amount_that_became_unusable_since_the_plan_counts_as_changed(client, store):
+    plan = await _plan(client, servings=6)
+    client.recipes[40]["steps"][1]["ingredients"][0]["amount"] = -1
+    with pytest.raises(SaveError, match="inzwischen geändert"):
+        await save_plan(plan, {}, client, URL, store)
+
+
 async def test_snapshot_is_the_whole_old_recipe(client, store):
     before = copy.deepcopy(client.recipes[40])
     result = await save_plan(await _plan(client, servings=6), {}, client, URL, store)

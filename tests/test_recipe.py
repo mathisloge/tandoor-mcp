@@ -72,6 +72,16 @@ def test_has_copy_of():
     assert recipe.has_copy_of(12) and not recipe.has_copy_of(31)
 
 
+@pytest.mark.parametrize("factor", ["0", "9999999999"])
+def test_link_line_with_an_impossible_factor_is_plain_text(factor):
+    assert _link(f"→ [Béchamel](/recipe/31) × {factor}") is None
+
+
+def test_header_has_no_amount():
+    header = parse_recipe(_with_step(ingredients=[header_json("Teig") | {"amount": 5}])).steps[0].ingredients[0]
+    assert header.amount is None
+
+
 # --- copies ----------------------------------------------------------------------------------------------------
 
 def _copy(factor="1", name=None, base=BECHAMEL) -> dict:
@@ -134,6 +144,13 @@ def test_base_with_step_recipe_is_not_copyable():
     base = {**BECHAMEL, "steps": [{**BECHAMEL["steps"][0], "step_recipe": 7}]}
     with pytest.raises(NotCopyable, match="Parmesan-Béchamel"):
         copy_step(BaseRecipeStepIn(base_recipe={"id": 31}), parse_recipe(base))
+
+
+@pytest.mark.parametrize("amount,factor", [(-1, "1"), (5e9, "1"), (4e8, "3")])
+def test_base_with_an_unusable_amount_is_not_copyable(amount, factor):
+    base = {**BECHAMEL, "steps": [{**BECHAMEL["steps"][0], "ingredients": [ingredient_json("Mehl", amount)]}]}
+    with pytest.raises(NotCopyable, match="Parmesan-Béchamel.*Mehl"):
+        copy_step(BaseRecipeStepIn(base_recipe={"id": 31}, factor=factor), parse_recipe(base))
 
 
 # --- from a draft to a payload ---------------------------------------------------------------------------------
@@ -259,12 +276,35 @@ async def test_long_decimal_amount_is_kept_exactly():
     ({"ingredients": [ingredient_json("x", 1) | {"food": None}]}, "Zutat ohne Lebensmittel"),
     ({"ingredients": [header_json("")]}, "Zwischenüberschrift ohne Text"),
     ({"ingredients": [header_json(None)]}, "Zwischenüberschrift ohne Text"),
+    ({"ingredients": [header_json("  ")]}, "Zwischenüberschrift ohne Text"),
+    ({"ingredients": [ingredient_json("Mehl", -1)]}, "Mehl.*negative Menge"),
+    ({"ingredients": [ingredient_json("Mehl", 5e9)]}, "Mehl.*Menge zu groß"),
+    ({"name": "", "step_recipe": 12}, "Schritt 1 bindet"),
 ])
 async def test_not_editable(fields, message):
     with pytest.raises(NotEditable, match=message):
         await _editable(_with_step(**fields))
     with pytest.raises(NotEditable, match=message):
         parse_recipe(_with_step(**fields)).literal_draft()
+
+
+async def test_recipe_without_steps_is_not_editable():
+    with pytest.raises(NotEditable, match="keine Schritte"):
+        await _editable({**LASAGNE, "steps": []})
+
+
+async def test_base_recipe_with_a_copy_is_not_editable():
+    with pytest.raises(NotEditable, match="Ein Grundrezept darf keine anderen Grundrezepte einbinden"):
+        await _editable({**LASAGNE, "keywords": [{"name": BASE_KEYWORD}]}, BASE)
+
+
+async def test_whatever_else_a_draft_rejects_is_not_editable():
+    with pytest.raises(NotEditable, match="servings"):
+        await _editable({**LASAGNE, "servings": -1})
+
+
+async def test_zero_servings_become_one():
+    assert (await _editable({**_with_step(), "servings": 0}))[0]["servings"] == 1
 
 
 async def test_draft_validates():
@@ -299,6 +339,7 @@ async def test_links_are_fetched_once():
     (ingredient_json("Ei", 0.0, None), "Ei"),
     (ingredient_json("Salz", 5, None, no_amount=True), "Salz"),
     (header_json("Für den Teig"), "## Für den Teig"),
+    (header_json(None), "## "),
     (ingredient_json("Mehl", -1), "-1 g Mehl"),  # no draft could hold it, but it can still be listed
 ])
 def test_readable_ingredient(ingredient, text):

@@ -14,7 +14,7 @@ from tandoor_mcp.diff import diff_recipe, is_empty
 from tandoor_mcp.draft import BASE_KEYWORD, BaseRecipeStepIn, Draft
 from tandoor_mcp.matching import MatchResult, Named, match_food, match_unit
 from tandoor_mcp.normalize import normalize
-from tandoor_mcp.recipe import (NotCopyable, Recipe, Step, copy_step, draft_recipe, keyword_names,
+from tandoor_mcp.recipe import (NotCopyable, NotEditable, Recipe, Step, copy_step, draft_recipe, keyword_names,
                                  parse_recipe)
 from tandoor_mcp.tandoor import TandoorClient, TandoorNotFound
 
@@ -128,23 +128,25 @@ async def _check_target(plan: Plan, items: dict[str, PlanItem], copies: dict[int
         if not draft.is_base_recipe:
             problems.append(f"Das Schlagwort „{BASE_KEYWORD}“ kann nicht entfernt werden, solange diese Rezepte es "
                             f"kopieren: {listed}")
-    if problems:
-        items["recipe"] = PlanItem("recipe", "recipe", target.name, "error", message="; ".join(problems))
     for step in target.steps:
         if step.has_file:
             plan.warnings.append(f"Schritt „{step.name or '(ohne Namen)'}“ hat einen Dateianhang, der beim "
                                  f"Speichern verloren geht.")
 
-    if any(isinstance(s, BaseRecipeStepIn) and i not in copies for i, s in enumerate(draft.steps)):
-        return  # a base reference is in error; there is nothing sensible to diff
-
     def stored_name(kind: Literal["food", "unit"], name: str) -> str:
         item = items[item_key(kind, name)]
         return item.match.name if item.status == "sure" else item.input
 
-    plan.changes = diff_recipe(target, draft_recipe(draft, draft.name, keyword_names(draft), copies, stored_name))
-    if is_empty(plan.changes):
-        plan.warnings.append(NO_CHANGES)
+    # With a base reference in error there is nothing sensible to diff.
+    if all(i in copies for i, s in enumerate(draft.steps) if isinstance(s, BaseRecipeStepIn)):
+        try:
+            plan.changes = diff_recipe(target, draft_recipe(draft, draft.name, keyword_names(draft), copies, stored_name))
+            if is_empty(plan.changes):
+                plan.warnings.append(NO_CHANGES)
+        except NotEditable as e:
+            problems.append(str(e))
+    if problems:
+        items["recipe"] = PlanItem("recipe", "recipe", target.name, "error", message="; ".join(problems))
 
 
 async def build_plan(draft: Draft, client: TandoorClient, recipe_id: int | None = None,

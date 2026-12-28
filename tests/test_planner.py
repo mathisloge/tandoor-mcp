@@ -85,12 +85,18 @@ async def test_base_ref_by_unknown_name_is_error(client):
     assert next(i for i in plan.items if i.kind == "base_recipe").status == "error"
 
 
-async def test_expansion_error_becomes_error_item(client):
+async def test_base_recipe_that_cannot_be_copied_is_an_error_item(client):
     client.add_recipe({**BOLOGNESE, "id": 14, "name": "Verschachtelt",
                        "steps": [{**BOLOGNESE["steps"][0], "step_recipe": 12}]})
     plan = await build_plan(_draft([{"base_recipe": {"id": 14}}]), client)
     item = next(i for i in plan.items if i.kind == "base_recipe")
     assert item.status == "error" and "Verschachtelt" in item.message
+
+
+async def test_base_recipe_with_an_unusable_amount_is_an_error_item(client):
+    client.recipes[12]["steps"][0]["ingredients"][0]["amount"] = -1
+    [error] = (await build_plan(_draft([{"base_recipe": {"id": 12}}]), client)).summary()["errors"]
+    assert error["key"] == "base:0" and "Hackfleisch" in error["message"]
 
 
 async def test_base_recipe_ingredients_are_not_matched(client):
@@ -222,6 +228,19 @@ async def test_step_recipe_target_is_error(client):
     recipe["steps"][1]["step_recipe"] = 12
     s = (await build_plan(draft, client, recipe_id=40)).summary()
     assert [e["key"] for e in s["errors"]] == ["recipe"] and "step_recipe" in s["errors"][0]["message"]
+
+
+async def test_target_with_an_unusable_amount_is_error(client):
+    recipe = _lasagne(client)
+    recipe["steps"][1]["ingredients"][0]["amount"] = -1
+    s = (await build_plan(_draft([{"ingredients": [_ing("Zwiebel", 1)]}]), client, recipe_id=40)).summary()
+    assert [e["key"] for e in s["errors"]] == ["recipe"] and "Lasagneplatten" in s["errors"][0]["message"]
+
+
+async def test_base_recipe_is_not_listed_as_its_own_copy(client):
+    client.recipes[12]["steps"][0]["instruction"] = "→ [Bolognese](/recipe/12) × 1"
+    draft = _draft([{"ingredients": [_ing("Zwiebel", 1)]}], is_base_recipe=True)
+    assert not any("Kopiert in" in w for w in (await build_plan(draft, client, recipe_id=12)).warnings)
 
 
 async def test_step_with_file_warns(client):

@@ -10,7 +10,7 @@ from tandoor_mcp.diff import diff_recipe, is_empty, summarize
 from tandoor_mcp.draft import BaseRecipeStepIn
 from tandoor_mcp.matching import Named
 from tandoor_mcp.planner import Plan, PlanItem, item_key
-from tandoor_mcp.recipe import (NotCopyable, Recipe, Step, copy_step, draft_recipe, keyword_names,
+from tandoor_mcp.recipe import (NotCopyable, NotEditable, Recipe, Step, copy_step, draft_recipe, keyword_names,
                                  parse_recipe)
 from tandoor_mcp.snapshots import SnapshotStore
 from tandoor_mcp.tandoor import TandoorClient, TandoorError, TandoorNotFound
@@ -220,6 +220,13 @@ async def _create(plan: Plan, res: _Resolution, client: TandoorClient, public_ur
     return _result(created.id, public_url, recipe, foods, res, writes)
 
 
+def _differ(planned: Recipe, current: Recipe) -> bool:
+    try:
+        return not is_empty(diff_recipe(planned, current))
+    except NotEditable:  # the plan's side was fine, or there would be no plan to save
+        return True
+
+
 async def _update(plan: Plan, res: _Resolution, client: TandoorClient, public_url: str, foods: list[Named],
                   snapshots: SnapshotStore) -> SaveResult:
     try:
@@ -230,7 +237,7 @@ async def _update(plan: Plan, res: _Resolution, client: TandoorClient, public_ur
     # updated_at alone misses edits made through Tandoor's ingredient endpoints, which never touch the recipe row;
     # comparing the content as well means the PATCH can only overwrite what the user saw in the diff.
     stamp = plan.target.updated_at
-    if not stamp or current.updated_at != stamp or not is_empty(diff_recipe(plan.target, current)):
+    if not stamp or current.updated_at != stamp or _differ(plan.target, current):
         raise SaveError(f"„{current.name}“ wurde inzwischen geändert — bitte neu planen")
     copies = await _fresh_copies(plan, client)
     draft = plan.draft

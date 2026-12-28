@@ -39,7 +39,7 @@ class FakeClient:
 
     def add_recipe(self, recipe: dict, base: bool = True) -> dict:
         recipe = {"keywords": [{"name": BASE_KEYWORD}] if base else [], "description": "",
-                  "updated_at": "2026-11-01T10:00:00+01:00", **recipe}
+                  "updated_at": "2026-11-01T10:00:00+01:00", **copy.deepcopy(recipe)}
         self.recipes[recipe["id"]] = recipe
         return recipe
 
