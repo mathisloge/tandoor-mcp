@@ -37,6 +37,14 @@ _Avoid_: Sync, re-expand
 A recipe as Claude writes and edits it, before anything is checked against Tandoor.
 _Avoid_: Input, proposal
 
+**Row**:
+A step or an ingredient as Tandoor holds it. It stays the same one while its name, text or amount changes.
+_Avoid_: Record, entry
+
+**Pair**:
+A step or an ingredient of a draft or snapshot together with the row it continues. What has no pair is new or removed.
+_Avoid_: Match (that is for foods and units), mapping
+
 **Unmanaged field**:
 A part of a Tandoor recipe that drafts do not carry, such as whether a step shows its ingredients table.
 _Avoid_: Extra field, metadata

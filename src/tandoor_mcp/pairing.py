@@ -1,7 +1,8 @@
 """Which steps and ingredients of a new version of a recipe are the ones Tandoor already has.
 
-Decided once per plan. keep_rows gives the paired ones the id of their row, and both what the plan shows (diff.py) and
-what is sent (recipe.py) go by these ids. So the changes shown and the changes made cannot differ.
+Steps are paired once per plan, their ingredients again when saving, since a decision can change which food a name
+means. keep_rows gives the paired ones the id of their row, and both the changes (diff.py) and what is sent (recipe.py)
+go by these ids.
 """
 
 from collections import Counter
@@ -13,7 +14,7 @@ from tandoor_mcp.normalize import normalize
 from tandoor_mcp.recipe import Ingredient, Recipe, Step, text_lines
 
 # From here on a step under another name counts as renamed, not as another step.
-_RENAMED = 0.5
+_RENAMED = 0.6
 _SHOWN_DECIMALS = Decimal("0.0001")  # Tandoor stores more than it shows
 
 Pairs = dict[int, int]  # position in the new version -> position in Tandoor; each at most once
@@ -74,6 +75,12 @@ def _similarity(old: Step, new: Step) -> float:
     if not shares:  # nothing to go by but the name
         return float(old.name.strip() == new.name.strip())
     return sum(shares) / len(shares)
+
+
+def rewritten_steps(current: Recipe, kept: Recipe) -> list[Step]:
+    """The steps of a recipe from keep_rows that share nothing with what their row held before."""
+    rows = {s.id: s for s in current.steps}
+    return [s for s in kept.steps if (old := rows.get(s.id)) and (old.body or old.ingredients) and not _similarity(old, s)]
 
 
 def _ingredient_tokens(step: Step) -> Iterable:

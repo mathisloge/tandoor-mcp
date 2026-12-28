@@ -1,11 +1,14 @@
 """Which steps and ingredients of a new version are the ones Tandoor has, and what they keep."""
 
+from dataclasses import replace
+
 import pytest
 
 from recipe_fixtures import BASE, copy_json, drafted, ingredient_json
 from tandoor_mcp.draft import Draft
+from tandoor_mcp.matching import Named
 from tandoor_mcp.pairing import keep_rows, pair_steps
-from tandoor_mcp.recipe import Recipe, parse_recipe
+from tandoor_mcp.recipe import Ingredient, Recipe, parse_recipe
 
 
 def _step(name="", instruction="", *foods, **kw) -> dict:
@@ -62,6 +65,10 @@ A, B, C = _step("Soße", "Zwiebel anbraten.", "Zwiebel"), _step("Soße", "Tomate
     ([A], [{**A, "name": ""}], [0]),
     ([A], [_step("Teig", "Kneten.", "Mehl")], [None]),
     ([_step("Alt")], [_step("Neu")], [None]),
+    ([_step("🔥")], [_step("❄")], [None]),
+    ([_step("Karotten", "Schälen und schneiden.", "Karotte")], [_step("Zwiebeln", "Schälen und schneiden.", "Zwiebel")], [None]),
+    ([_step("Karotten", "Schälen und in Scheiben schneiden.", "Karotte", "Salz")],
+     [_step("Kartoffeln", "Kochen und schneiden.", "Kartoffel", "Salz")], [None]),
     # unnamed
     ([_step("", "Eins."), _step("", "Zwei.")], [_step("", "Zwei."), _step("", "Drei.")], [1, None]),
     ([_step("", "Eins."), _step("", "Zwei.")], [_step("", "Zwei."), _step("", "Eins.")], [1, 0]),
@@ -90,6 +97,7 @@ def _salt(amount, note="", food="Salz") -> dict:
     ([_salt(1), _salt(1)], [_salt(1), _salt(1), _salt(1)], [0, 1, None]),
     ([_salt(1), _salt(2, food="salz")], [_salt(1, food="salz"), _salt(2)], [1, 0]),
     ([_salt(1)], [_salt(1, food="Pfeffer")], [None]),
+    ([_salt(1, food="%")], [_salt(1, food="€")], [None]),
 ])
 def test_ingredients(old, new, rows):
     [step] = _fit(_current({"name": "A", "ingredients": old}), {"name": "A", "ingredients": new}).steps
@@ -113,3 +121,28 @@ def test_copy_follows_a_renamed_base_recipe():
     current = parse_recipe({**BASE, "id": 40, "steps": [copy_json(base={**BASE, "name": "Bolo"})]})
     [step] = _fit(current, _copy("2")).steps
     assert step.id == 900 and step.name == "Bolognese (2×)" and step.link.name == "Bolognese"
+
+
+def test_copies_of_the_same_name_pair_by_factor():
+    """Without amounts nothing else tells them apart."""
+    base = {**BASE, "steps": [{**BASE["steps"][0], "ingredients": []}]}
+    [once] = parse_recipe({**BASE, "steps": [copy_json("1", "Sugo (2×)", base)]}).steps
+    [twice] = parse_recipe({**BASE, "steps": [copy_json("2", "Sugo", base)]}).steps
+    assert once.name == twice.name
+    current = replace(_current(), steps=(replace(twice, id=1), replace(once, id=2)))
+    assert pair_steps(current, replace(current, steps=(once,))) == {0: 1}
+
+
+def test_unnamed_copy_does_not_become_another_unnamed_step():
+    current = _current(_copy("1"))
+    current = replace(current, steps=(replace(current.steps[0], name=""),))
+    assert _fit(current, _step("", "Salat waschen.")).steps[0].id is None
+
+
+def test_header_keeps_a_food_nobody_sees():
+    food = Named(5, "Mehl")
+    current = _current(_step("Teig"))
+    header = Ingredient(food, None, None, "für oben", is_header=True, id=10)
+    current = replace(current, steps=(replace(current.steps[0], ingredients=(header,)),))
+    [step] = _fit(current, {"name": "Teig", "ingredients": [{"food": "Für oben", "is_header": True}]}).steps
+    assert step.ingredients == (replace(header, note="Für oben"),)

@@ -45,7 +45,8 @@ def _new(steps, base=BASE, **kw) -> Recipe:
 
 
 def _diff(current: Recipe, new: Recipe) -> dict:
-    return diff_recipe(current, keep_rows(current, new, pair_steps(current, new)))
+    copies = [at for at, step in enumerate(new.steps) if step.link]
+    return diff_recipe(current, keep_rows(current, new, pair_steps(current, new)), copies)
 
 
 SOSSE_GOT = _step("Soße", [_got("Salz", 2, "TL"), _got("Sellerie", 50)], "Anbraten.\nMit Salz abschmecken.", 10)
@@ -133,8 +134,19 @@ def test_copy_refreshed():
 
 def test_copy_factor_change():
     step = _only_step(_diff(_current([copy_json("1")]), _new([_sent_copy("2")])))
-    assert step["status"] == "changed" and step["factor"] == ["1", "2"] and step["step"] == "Bolognese (2×)"
+    assert step["status"] == "changed" and step["factor"] == ["1", "2"] and "name" not in step and step["step"] == "Bolognese (2×)"
     assert step["ingredients"] == ["Hackfleisch: 500 g → 1000 g"]
+
+
+def test_copy_renamed_together_with_its_factor():
+    step = _only_step(_diff(_current([copy_json("1")]), _new([{**_sent_copy("2"), "name": "Sugo"}])))
+    assert (step["factor"], step["name"]) == (["1", "2"], ["Bolognese", "Sugo (2×)"]) and "base_recipe" not in step
+
+
+def test_base_recipe_renamed():
+    step = _only_step(_diff(_current([copy_json("2")]), _new([_sent_copy("2")], base={**BASE, "name": "Ragù"})))
+    assert step == {"step": "Ragù (2×)", "status": "refreshed", "base_recipe": ["Bolognese", "Ragù"],
+                    "name": ["Bolognese (2×)", "Ragù (2×)"]}
 
 
 def test_added_removed_and_unchanged_count():

@@ -148,7 +148,8 @@ def create_app(client: TandoorClient, public_recipe_url: str, auth: AuthProvider
         Mit recipe_id wird das bestehende Rezept geändert statt ein neues angelegt (draft vorher mit get_recipe
         holen). Dann kommt changes dazu: was sich gegenüber dem Stand in Tandoor ändern würde — dem Nutzer knapp
         zeigen, bevor gespeichert wird. Alles andere bleibt, auch was der draft nicht enthält (Dateianhänge,
-        ausgeblendete Zutatentabellen); was doch verloren geht, steht unter warnings.
+        ausgeblendete Zutatentabellen); was doch verloren geht, steht unter warnings. base_recipe in changes: das
+        kopierte Grundrezept heißt inzwischen anders [alt, neu].
 
         draft: {"name", "servings", "description"?, "servings_text"?, "working_time"?, "waiting_time"?,
         "keywords"?, "is_base_recipe"?, "steps": [ {"name"?, "instruction"?, "time"?, "ingredients": [{"food",

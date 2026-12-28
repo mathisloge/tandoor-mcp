@@ -270,6 +270,29 @@ async def test_what_tandoor_saved_differently_is_a_warning_naming_the_snapshot(c
     assert "Schichten" in warning and result.snapshot_id in warning
 
 
+async def test_replaced_rows_are_noticed_although_they_look_the_same(client, store):
+    def as_new(payload, *path):
+        """What Tandoor would make of rows sent without their ids."""
+        [step] = [s for s in client.recipes[40]["steps"] if s["name"] == "Schichten"]
+        ingredient = {**step["ingredients"][0], "order": 0}
+        payload["steps"][1]["ingredients"] = [{k: v for k, v in ingredient.items() if k != "id"}]
+        if path:
+            payload["steps"][1] = {**{k: v for k, v in step.items() if k != "id"}, "time": 0,
+                                   "ingredients": payload["steps"][1]["ingredients"]}
+
+    [warning] = (await _with_an_update_that(client, store, as_new, servings=6)).warnings
+    assert "Schichten" in warning
+    [warning] = (await _with_an_update_that(client, store, lambda p: as_new(p, "step"), servings=7)).warnings
+    assert "Schritte" in warning
+
+
+async def test_a_third_is_saved_without_a_warning(client, store):
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(40)), client)
+    draft["steps"][1]["ingredients"] = [{"food": "Lasagneplatten", "amount": "1/3", "unit": "g"},
+                                        {"food": "Mehl", "amount": "2/3", "unit": "g"}]
+    assert (await save_plan(await _plan(client, steps=draft["steps"]), {}, client, URL, store)).warnings == []
+
+
 async def test_dropped_step_and_keyword_are_noticed(client, store):
     def drop(payload):
         payload["steps"][0]["id"] = None
@@ -530,3 +553,40 @@ async def test_restore_lists_foods_units_and_keywords_once(client, store):
         setattr(client, name, counted)
     await _restore(client, store, snapshot_id)
     assert sorted(calls) == ["foods", "keywords", "units"]
+
+
+async def test_restored_copy_is_changed_not_refreshed(client, store):
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(40)), client)
+    client.recipes[12]["steps"][0]["ingredients"][0]["amount"] = 600
+    snapshot_id = await _saved(client, store, steps=draft["steps"])
+    [entry] = (await _restore(client, store, snapshot_id)).changes["steps"]
+    assert entry["status"] == "changed" and entry["ingredients"] == ["Hackfleisch: 1200 g → 1000 g"]
+
+
+# --- a renamed base recipe ------------------------------------------------------------------------------------------
+
+async def test_renamed_base_recipe_is_shown_even_if_the_copy_has_its_own_name(client, store):
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(40)), client)
+    draft["steps"][0]["name"] = "Sugo"
+    await _saved(client, store, steps=draft["steps"])
+    client.recipes[12]["name"] = "Ragù"
+    plan = await _plan(client)
+    assert plan.warnings == [] and plan.changes["steps"] == [
+        {"step": "Sugo (2×)", "status": "refreshed", "base_recipe": ["Bolognese", "Ragù"]}]
+    await save_plan(plan, {}, client, URL, store)
+    assert client.recipes[40]["steps"][0]["instruction"].startswith("→ [Ragù](/recipe/12)")
+    assert (await _plan(client)).warnings == [NO_CHANGES]
+
+
+# --- a file on a step that was rewritten -----------------------------------------------------------------------------
+
+async def test_file_on_a_completely_rewritten_step_is_mentioned(client):
+    _layered(client)
+    draft, _ = await editable_draft(parse_recipe(await client.recipe(40)), client)
+    draft["steps"][1] |= {"instruction": "Salat waschen.", "ingredients": [{"food": "Zwiebel", "amount": 1}]}
+    [warning] = (await _plan(client, steps=draft["steps"])).warnings
+    assert "„skizze.pdf“" in warning and "„Schichten“" in warning
+    draft["steps"][1]["instruction"] = "Lasagne schichten."
+    assert (await _plan(client, steps=draft["steps"])).warnings == []
+    client.recipes[40]["steps"][1] |= {"instruction": "", "ingredients": []}  # nothing but the file before
+    assert (await _plan(client, steps=draft["steps"])).warnings == []

@@ -8,6 +8,7 @@ objects. The result is compact on purpose: Claude relays it to the user before a
 
 import difflib
 from decimal import Decimal
+from typing import Collection
 
 from tandoor_mcp.matching import Named
 from tandoor_mcp.normalize import format_factor
@@ -69,11 +70,14 @@ def _instruction_lines(old: tuple[str, ...], new: tuple[str, ...]) -> list[str]:
     return changed[:MAX_INSTRUCTION_LINES] + ["…"] if len(changed) > MAX_INSTRUCTION_LINES else changed
 
 
-def _step_entry(label: str, old: Step, new: Step) -> dict | None:
+def _step_entry(label: str, old: Step, new: Step, is_refreshed: bool) -> dict | None:
     entry: dict = {}
-    if old.link and new.link and old.link.factor != new.link.factor:
-        entry["factor"] = [format_factor(old.link.factor), format_factor(new.link.factor)]
-    elif old.name != new.name:
+    if old.link and new.link:
+        if old.link.factor != new.link.factor:
+            entry["factor"] = [format_factor(old.link.factor), format_factor(new.link.factor)]
+        if old.link.name != new.link.name:
+            entry["base_recipe"] = [old.link.name, new.link.name]
+    if old.name != new.name and not ("factor" in entry and old.own_name == new.own_name):
         entry["name"] = [old.name, new.name]
     if old.time != new.time:
         entry["time"] = [old.time, new.time]
@@ -86,7 +90,7 @@ def _step_entry(label: str, old: Step, new: Step) -> dict | None:
             entry[field] = [before and before["name"], value and value["name"]] if field == "file" else [before, value]
     if not entry:
         return None
-    status = "refreshed" if new.link and "factor" not in entry else "changed"
+    status = "refreshed" if is_refreshed and "factor" not in entry else "changed"
     return {"step": label, "status": status, **entry}
 
 
@@ -121,14 +125,14 @@ def removed_steps(current: Recipe, new: Recipe) -> list[tuple[str, Step]]:
     return [(_label(s, at), s) for at, s in enumerate(current.steps) if s.id not in kept]
 
 
-def diff_recipe(current: Recipe, new: Recipe) -> dict:
-    """`new`: from keep_rows."""
+def diff_recipe(current: Recipe, new: Recipe, copies: Collection[int]) -> dict:
+    """`new`: from keep_rows. `copies`: positions of the steps just built from their base recipe."""
     rows = {s.id: s for s in current.steps}
     entries, unchanged = [], 0
     for at, step in enumerate(new.steps):
         if step.id is None:
             entries.append({"step": _label(step, at), "status": "added"})
-        elif entry := _step_entry(_label(step, at), rows[step.id], step):
+        elif entry := _step_entry(_label(step, at), rows[step.id], step, at in copies):
             entries.append(entry)
         else:
             unchanged += 1

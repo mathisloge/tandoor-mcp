@@ -159,7 +159,7 @@ async def _update(plan: Plan, name: str, resolved: Resolution, keywords: list[Na
     def new() -> Recipe:
         return keep_rows(current, plan.recipe(name, keywords, copies, resolved.get), plan.pairs)
 
-    changes = diff_recipe(current, new())
+    changes = diff_recipe(current, new(), copies)
     if is_empty(changes):
         raise SaveError("Keine Änderungen gegenüber dem Stand in Tandoor — nichts gespeichert")
     try:

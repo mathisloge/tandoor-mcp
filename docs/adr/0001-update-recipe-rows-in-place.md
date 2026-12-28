@@ -3,9 +3,10 @@
 Tandoor keeps steps and ingredients as rows. The connector used to send an updated recipe without row ids, so Tandoor
 replaced every row, and every unmanaged field (attached file, hidden ingredients table, import text) was lost with it,
 even when only the servings changed. An update now pairs the steps and ingredients of the draft with the rows Tandoor
-has, once per plan. Both the changes shown and the payload follow from that pairing (`pairing.py`). A paired row is
-sent with its id and only the fields that differ; everything else is left out, and Tandoor keeps it. Only ids read from
-this very recipe are sent, because Tandoor would share a row of another recipe between both.
+has: steps once per plan, ingredients again after the decisions, which can change the food a name means. Both the
+changes shown and the payload follow from that pairing (`pairing.py`). A paired row is sent with its id and only the
+fields that differ; everything else is left out, and Tandoor keeps it. Only ids read from this very recipe are sent,
+because Tandoor would share a row of another recipe between both.
 
 Tandoor does not make this safe by itself: a PATCH is not a transaction, and unknown ids are skipped without an error.
 Therefore the recipe is read again directly before the PATCH, new rows are always complete, and the answer is compared

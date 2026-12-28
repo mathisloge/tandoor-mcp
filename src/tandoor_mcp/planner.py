@@ -14,7 +14,7 @@ from tandoor_mcp.diff import diff_recipe, is_empty, removed_steps
 from tandoor_mcp.draft import BASE_KEYWORD, BaseRecipeStepIn, Draft
 from tandoor_mcp.matching import DraftMatches, KeywordMatches, Named, PlanItem, Stored, match_keywords
 from tandoor_mcp.normalize import normalize
-from tandoor_mcp.pairing import Pairs, keep_rows, pair_steps
+from tandoor_mcp.pairing import Pairs, keep_rows, pair_steps, rewritten_steps
 from tandoor_mcp.recipe import (Lookup, NotCopyable, NotEditable, Recipe, Step, copy_step, draft_recipe,
                                  keyword_names, parse_recipe)
 from tandoor_mcp.tandoor import TandoorClient, TandoorNotFound
@@ -102,7 +102,7 @@ async def _check_target(plan: Plan, copies: dict[int, Step], client: TandoorClie
         try:
             plan.pairs = pair_steps(target, new)
             new = keep_rows(target, new, plan.pairs)
-            plan.changes = diff_recipe(target, new)
+            plan.changes = diff_recipe(target, new, copies)
         except NotEditable as e:
             problems.append(str(e))
         else:
@@ -110,7 +110,11 @@ async def _check_target(plan: Plan, copies: dict[int, Step], client: TandoorClie
                 plan.warnings.append(NO_CHANGES)
             plan.warnings += [f"„{label}“ wird entfernt; der Dateianhang „{step.file['name']}“ geht dabei verloren."
                               for label, step in removed_steps(target, new) if step.file]
-            if plan.snapshot and (lost := _lost_texts(plan.snapshot, new)):
+            if plan.snapshot is None:
+                plan.warnings += [f"Der Dateianhang „{step.file['name']}“ bleibt an „{step.name or 'Schritt ohne Namen'}“, "
+                                  f"obwohl der Schritt jetzt etwas ganz anderes enthält."
+                                  for step in rewritten_steps(target, new) if step.file]
+            elif lost := _lost_texts(plan.snapshot, new):
                 plan.warnings.append(f"Der Importtext von {lost} Zutat{'en' if lost > 1 else ''} "
                                      f"(original_text) lässt sich nicht zurückholen.")
     if problems:
