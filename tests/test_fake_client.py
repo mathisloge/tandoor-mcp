@@ -28,8 +28,8 @@ async def test_keyword_id_none_without_base_recipes():
 async def test_create_recipe_resolves_nested_foods_like_tandoor():
     c = FakeClient(foods=[Named(1, "Zwiebel", "Zwiebeln")], units=[Named(2, "g", "g")])
     recipe = await c.create_recipe({"name": "R", "steps": [{"ingredients": [
-        {"food": {"name": "ZWIEBEL"}, "unit": {"name": "g"}},
-        {"food": {"name": "Yuzukosho"}, "unit": None},
+        {"food": {"name": "ZWIEBEL"}, "unit": {"name": "g"}, "amount": 1},
+        {"food": {"name": "Yuzukosho"}, "unit": None, "amount": 1},
     ]}]})
     first, second = recipe["steps"][0]["ingredients"]
     assert first["food"]["id"] == 1 and first["unit"]["id"] == 2
@@ -50,7 +50,7 @@ async def test_fake_update_replaces_steps_and_bumps_updated_at():
 async def test_fake_update_resolves_foods_and_can_fail():
     c = FakeClient(foods=[Named(1, "Zwiebel", "Zwiebeln")], units=[])
     c.add_recipe({"id": 1, "name": "A", "steps": []}, base=False)
-    await c.update_recipe(1, {"steps": [{"ingredients": [{"food": {"name": "zwiebeln"}, "unit": None}]}]})
+    await c.update_recipe(1, {"steps": [{"ingredients": [{"food": {"name": "zwiebeln"}, "unit": None, "amount": 1}]}]})
     assert (await c.recipe(1))["steps"][0]["ingredients"][0]["food"]["id"] == 1
     c.fail_update_recipe = True
     with pytest.raises(TandoorError):
@@ -78,7 +78,7 @@ async def test_fake_keyword_usage():
 # --- foods, units and keywords by id (tests/integration/test_tandoor_facts.py shows the real ones do the same)
 
 def _recipe(kind: str, ref: dict) -> dict:
-    ing = {"food": {"name": "Mehl"}, "unit": None, **({} if kind == "keyword" else {kind: ref})}
+    ing = {"food": {"name": "Mehl"}, "unit": None, "amount": 1, **({} if kind == "keyword" else {kind: ref})}
     return {"name": "R", "steps": [{"ingredients": [ing]}], "keywords": [ref] if kind == "keyword" else []}
 
 
@@ -130,3 +130,98 @@ async def test_a_recipe_shows_the_current_names():
     c.rename("food", "Sahne", "Rahm")
     assert (await c.recipe(1))["steps"][0]["ingredients"][0]["food"] == {
         "id": recipe["steps"][0]["ingredients"][0]["food"]["id"], "name": "Rahm", "plural_name": None}
+
+
+# --- rows by id, as in test_tandoor_facts.py ---------------------------------------------------------------------
+
+def _client() -> FakeClient:
+    """Recipe 1: step Eins with a file, a hidden ingredients table and A and B, step Zwei with C."""
+    c = FakeClient(foods=[], units=[])
+
+    def ingredient(food, order):
+        return {"food": {"name": food}, "unit": {"name": "g"}, "amount": 1 / 3, "order": order, "original_text": food}
+
+    c.add_recipe({"id": 1, "name": "R", "steps": [
+        {"name": "Eins", "order": 0, "file": c.add_file("a.pdf"), "show_ingredients_table": False,
+         "ingredients": [ingredient("A", 0), ingredient("B", 1)]},
+        {"name": "Zwei", "order": 1, "ingredients": [ingredient("C", 0)]}]})
+    return c
+
+
+async def _ids(c) -> list[tuple[int, list[int]]]:
+    return [(s["id"], [i["id"] for i in s["ingredients"]]) for s in (await c.recipe(1))["steps"]]
+
+
+async def test_rows_with_ids_keep_what_is_left_out():
+    c = _client()
+    before = await c.recipe(1)
+    [(one, [a, b]), (two, _)] = ids = await _ids(c)
+    after = await c.update_recipe(1, {"steps": [
+        {"id": one, "ingredients": [{"id": a, "note": "fein", "original_text": "ignoriert"}, {"id": b}]}, {"id": two}]})
+    before["steps"][0]["ingredients"][0]["note"] = "fein"
+    assert after["steps"] == before["steps"] and await _ids(c) == ids
+    assert c.recipes[1]["steps"][0]["ingredients"][0]["amount"] == 1 / 3  # only shown rounded
+    assert after["steps"][0]["ingredients"][0]["amount"] == 0.3333
+
+
+async def test_rows_without_ids_are_new_and_left_out_ones_detached():
+    c = _client()
+    [(one, _), (two, [cc])] = await _ids(c)
+    after = await c.update_recipe(1, {"steps": [{"order": 1, "ingredients": []}, {"id": two, "order": 0}]})
+    assert [s["id"] for s in after["steps"]][0] == two and after["steps"][1]["show_ingredients_table"] is True
+    after = await c.update_recipe(1, {"steps": [{"id": one}]})
+    assert after["steps"][0]["name"] == "Eins"
+
+
+@pytest.mark.parametrize("row_id", [999, None])
+async def test_unknown_and_null_ids_are_dropped(row_id):
+    c = _client()
+    ids = await _ids(c)
+    steps = [{"id": s, "ingredients": [{"id": i} for i in ings] + [{"id": row_id, "note": "x"}]} for s, ings in ids]
+    await c.update_recipe(1, {"steps": [*steps, {"id": row_id, "ingredients": []}]})
+    assert await _ids(c) == ids
+
+
+@pytest.mark.parametrize("missing", ["food", "unit", "amount"])
+async def test_incomplete_new_row_fails_late(missing):
+    c = _client()
+    [(one, [a, b]), (two, [cc])] = await _ids(c)
+    new = {"food": {"name": "D"}, "unit": None, "amount": 1}
+    del new[missing]
+    with pytest.raises(TandoorError, match=f"HTTP 400.*{missing}"):
+        await c.update_recipe(1, {"name": "Neu", "steps": [{"id": one, "ingredients": [{"id": a}]},
+                                                           {"id": two, "name": "Drei", "ingredients": [new]}]})
+    recipe = await c.recipe(1)
+    assert recipe["name"] == "Neu" and [s["name"] for s in recipe["steps"]] == ["Eins", "Drei"]
+    assert await _ids(c) == [(one, [a]), (two, [cc])]
+
+
+async def test_invalid_amount_changes_nothing():
+    c = _client()
+    before = await c.recipe(1)
+    [(one, _), (two, [cc])] = await _ids(c)
+    with pytest.raises(TandoorError, match="HTTP 400"):
+        await c.update_recipe(1, {"name": "Neu", "steps": [{"id": one}, {"id": two, "ingredients": [
+            {"id": cc, "amount": "viel"}]}]})
+    assert await c.recipe(1) == before
+
+
+async def test_unknown_food_id_on_an_existing_row_is_ignored():
+    c = _client()
+    [(_, _), (two, [cc])] = await _ids(c)
+    after = await c.update_recipe(1, {"steps": [{"id": two, "ingredients": [
+        {"id": cc, "food": {"id": 999, "name": "weg"}, "unit": None}]}]})
+    [ingredient] = after["steps"][0]["ingredients"]
+    assert ingredient["food"]["name"] == "C" and ingredient["unit"] is None
+
+
+async def test_file_of_a_step():
+    c = _client()
+    [(one, _), (two, _)] = await _ids(c)
+    file = (await c.recipe(1))["steps"][0]["file"]
+    unknown = {"id": 999, "name": "weg"}
+    after = await c.update_recipe(1, {"steps": [{"id": one, "file": unknown}, {"id": two, "file": file},
+                                                {"ingredients": [], "order": 2, "file": unknown}]})
+    assert [s["file"] and s["file"]["name"] for s in after["steps"]] == ["a.pdf", "a.pdf", None]
+    after = await c.update_recipe(1, {"steps": [{"id": one, "file": None}]})
+    assert after["steps"][0]["file"] is None

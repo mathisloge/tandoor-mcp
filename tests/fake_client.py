@@ -20,6 +20,21 @@ def _ref(o: Named) -> dict:
     return {"id": o.id, "name": o.name, "plural_name": o.plural_name}
 
 
+_STEP_DEFAULTS = {"name": "", "instruction": "", "time": 0, "order": 0, "file": None, "step_recipe": None,
+                  "show_ingredients_table": True, "show_as_header": True, "ingredients": []}
+_INGREDIENT_DEFAULTS = {"food": None, "unit": None, "amount": 0, "note": None, "order": 0, "is_header": False,
+                        "no_amount": False, "original_text": None}
+
+
+def _in_order(rows: list[dict]) -> list[dict]:
+    return sorted(rows, key=lambda r: r["order"])
+
+
+def _require(fields: dict, *names: str) -> None:
+    if missing := [n for n in names if n not in fields]:
+        raise TandoorError(f"Tandoor: HTTP 400: {{'{missing[0]}': ['required']}}")
+
+
 class FakeClient:
     def __init__(self, foods: list[Named] | None = None, units: list[Named] | None = None):
         self._objects: dict[str, list[Named]] = {
@@ -30,6 +45,9 @@ class FakeClient:
         self.food_aliases: dict[str, str] = {}  # normalized alias -> name of the target
         self.unit_aliases: dict[str, str] = {}
         self.recipes: dict[int, dict] = {}
+        # Every step and ingredient by id, also those no recipe holds any more: Tandoor detaches rows, it keeps them.
+        self._rows: dict[str, dict[int, dict]] = {"step": {}, "ingredient": {}}
+        self.files: dict[int, str] = {}  # id -> name
         self.created: list[tuple[str, str]] = []  # ("food"|"unit"|"recipe", name), in call order
         # Foods/units Tandoor would create on its own because a recipe payload named one that does not exist.
         self.implicitly_created: list[tuple[str, str]] = []
@@ -47,11 +65,14 @@ class FakeClient:
         return self._next_id
 
     def add_recipe(self, recipe: dict, base: bool = True) -> dict:
-        """Its foods, units and keywords go by name; the ids become those of the stored objects."""
+        """Its foods, units and keywords go by name; the ids become those of the stored objects. Rows without an id
+        get one, and every row what Tandoor shows for fields that were never set."""
         recipe = {"keywords": [{"name": BASE_KEYWORD}] if base else [], "description": "",
                   "updated_at": "2026-11-01T10:00:00+01:00", **copy.deepcopy(recipe)}
         recipe["keywords"] = [_ref(self.add("keyword", k["name"])) for k in recipe["keywords"]]
+        recipe["steps"] = [self._add_row("step", _STEP_DEFAULTS, step) for step in recipe["steps"]]
         for step in recipe["steps"]:
+            step["ingredients"] = [self._add_row("ingredient", _INGREDIENT_DEFAULTS, i) for i in step["ingredients"]]
             for ing in step["ingredients"]:
                 for kind in ("food", "unit"):
                     if ing.get(kind):
@@ -69,6 +90,19 @@ class FakeClient:
 
     def remove(self, kind: str, name: str) -> None:
         self._objects[kind] = [o for o in self._objects[kind] if o.name != name]
+
+    def add_file(self, name: str) -> dict:
+        """The file as a step shows it."""
+        file_id = self._id()
+        self.files[file_id] = name
+        return {"id": file_id, "name": name, "file_download": f"https://tandoor/api/download-file/{file_id}/"}
+
+    def _add_row(self, table: str, defaults: dict, fields: dict) -> dict:
+        row = {**copy.deepcopy(defaults), **fields}
+        if row.get("id") is None or row["id"] in self._rows[table]:
+            row["id"] = self._id()
+        self._rows[table][row["id"]] = row
+        return row
 
     def food(self, name: str) -> Named:
         return next(f for f in self._objects["food"] if f.name == name)
@@ -126,39 +160,102 @@ class FakeClient:
         self.created.append(("unit", name))
         return self._get_or_create("unit", name)[0]
 
+    async def file(self, file_id: int) -> dict:
+        if file_id not in self.files:
+            raise TandoorNotFound(f"Tandoor GET /api/user-file/{file_id}/: HTTP 404")
+        return {"id": file_id, "name": self.files[file_id]}
+
     async def create_recipe(self, payload: dict) -> dict:
         self.created.append(("recipe", payload["name"]))
         self.payloads.append(copy.deepcopy(payload))
         if self.fail_create_recipe:
             raise TandoorError("Tandoor POST /api/recipe/: HTTP 400: {'steps': ['invalid']}")
-        recipe = {"id": self._id(), "updated_at": "2026-11-01T10:00:00+01:00", **copy.deepcopy(payload)}
-        self._resolve_nested(recipe)
+        recipe = {"id": self._id(), "updated_at": "2026-11-01T10:00:00+01:00", "steps": []}
+        self._write(recipe, copy.deepcopy(payload))
         self.recipes[recipe["id"]] = recipe
         return self._shown(recipe)
 
-    # Tandoor's PATCH (drf-writable-nested): given fields replace, keywords and steps are replaced as a whole.
     async def update_recipe(self, recipe_id: int, payload: dict) -> dict:
         self.created.append(("update", payload.get("name", self.recipes[recipe_id]["name"])))
         self.payloads.append(copy.deepcopy(payload))
         if self.fail_update_recipe:
             raise TandoorError(f"Tandoor PATCH /api/recipe/{recipe_id}/: HTTP 500: server error")
         recipe = self.recipes[recipe_id]
-        new = copy.deepcopy(payload)
-        for step in new.get("steps", []):
-            step["id"] = self._id()
-        self._resolve_nested(new)
-        recipe.update(new)
+        for ing in (i for s in payload.get("steps", []) for i in s.get("ingredients", [])):
+            try:
+                float(ing.get("amount", 0))  # values are checked up front, missing ones only when a row is written
+            except ValueError:
+                raise TandoorError("Tandoor: HTTP 400: {'amount': ['invalid']}") from None
         self._updates += 1
         recipe["updated_at"] = f"2026-11-01T11:00:00.{self._updates:06d}+01:00"
+        self._write(recipe, copy.deepcopy(payload))
         return self._shown(recipe)
+
+    # --- rows as Tandoor writes them (drf-writable-nested) ---------------------------------------
+    # One after the other and without a transaction: an error leaves what was written before it.
+    def _write(self, recipe: dict, payload: dict) -> None:
+        steps = payload.pop("steps", None)
+        keywords = payload.pop("keywords", None)
+        recipe.update(payload)
+        if keywords is not None:
+            found = [self._resolve("keyword", k) for k in keywords]
+            recipe["keywords"] = [_ref(k) for k in found if k is not None]  # an unknown id is silently dropped
+        if steps is not None:
+            recipe["steps"] = self._write_rows("step", steps)
+
+    def _write_rows(self, table: str, payloads: list[dict]) -> list[dict]:
+        write = self._write_step if table == "step" else self._write_ingredient
+        rows = []
+        for fields in payloads:
+            if "id" not in fields:
+                rows.append(write(None, fields))
+            elif row := self._rows[table].get(fields.pop("id")):
+                rows.append(write(row, fields))
+            # an unknown id, or null, is silently dropped
+        return rows
+
+    def _write_step(self, row: dict | None, fields: dict) -> dict:
+        if row is None:
+            _require(fields, "ingredients")
+            row = self._add_row("step", _STEP_DEFAULTS, {"ingredients": []})
+        ingredients = fields.pop("ingredients", None)
+        if fields.get("file") and fields["file"]["id"] not in self.files:
+            del fields["file"]
+        row.update(fields)
+        if ingredients is not None:
+            row["ingredients"] = self._write_rows("ingredient", ingredients)
+        return row
+
+    def _write_ingredient(self, row: dict | None, fields: dict) -> dict:
+        new = row is None
+        if new:
+            _require(fields, "food", "unit", "amount")
+        else:
+            fields.pop("original_text", None)
+        for kind in ("food", "unit"):
+            if fields.get(kind):
+                stored = self._resolve(kind, fields[kind])
+                if stored is None and new:
+                    raise TandoorError(f"Tandoor: HTTP 400: {{'{kind}': ['required']}}")
+                fields[kind] = _ref(stored) if stored else row[kind]
+        if new:
+            return self._add_row("ingredient", _INGREDIENT_DEFAULTS, fields)
+        row.update(fields)
+        return row
 
     # --- foods, units and keywords as Tandoor treats them ---------------------------------------
     def _by_id(self, kind: str, object_id: int | None) -> Named | None:
         return next((o for o in self._objects[kind] if o.id == object_id), None)
 
     def _shown(self, recipe: dict) -> dict:
-        """A GET: the objects a recipe refers to appear under the name they have now."""
+        """A GET: rows in their order, amounts rounded, and the objects a recipe refers to under the name they have
+        now."""
         recipe = copy.deepcopy(recipe)
+        recipe["steps"] = _in_order(recipe.get("steps", []))
+        for step in recipe["steps"]:
+            step["ingredients"] = _in_order(step["ingredients"])
+            for ing in step["ingredients"]:
+                ing["amount"] = round(float(ing["amount"]), 4)
         refs = [("keyword", k) for k in recipe.get("keywords", [])]
         refs += [(kind, ing[kind]) for step in recipe.get("steps", []) for ing in step["ingredients"]
                  for kind in ("food", "unit") if ing.get(kind)]
@@ -197,15 +294,3 @@ class FakeClient:
         self.renamed.append((kind, stored.name, ref["name"]))
         self.rename(kind, stored.name, ref["name"])
         return self._by_id(kind, ref["id"])
-
-    def _resolve_nested(self, payload: dict) -> None:
-        if "keywords" in payload:
-            keywords = [self._resolve("keyword", k) for k in payload["keywords"]]
-            payload["keywords"] = [_ref(k) for k in keywords if k is not None]  # an unknown id is silently dropped
-        for step in payload.get("steps", []):
-            for ing in step["ingredients"]:
-                for kind in ("food", "unit"):
-                    if ing.get(kind):
-                        if (stored := self._resolve(kind, ing[kind])) is None:
-                            raise TandoorError(f"Tandoor: HTTP 400: {{'{kind}': ['required']}}")
-                        ing[kind] = _ref(stored)

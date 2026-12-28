@@ -174,6 +174,6 @@ async def test_amount_that_became_unusable_since_the_plan_counts_as_changed(clie
 
 
 async def test_snapshot_is_the_whole_old_recipe(client, store):
-    before = copy.deepcopy(client.recipes[40])
+    before = await client.recipe(40)
     result = await save_plan(await _plan(client, servings=6), {}, client, URL, store)
     assert store.load(40, result.snapshot_id)["recipe"] == before
