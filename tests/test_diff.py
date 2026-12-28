@@ -70,7 +70,7 @@ def test_no_amount_equals_no_amount():
 
 def test_servings_and_keywords():
     changes = diff_recipe(_current([SOSSE_GOT]),
-                          _new([SOSSE_SENT], servings=6, keywords=["pasta", "vegetarisch"]))
+                          _new([SOSSE_SENT], servings=6, keywords=["Pasta", "vegetarisch"]))
     assert changes["recipe"] == {"servings": [4, 6], "keywords": {"added": ["vegetarisch"], "removed": []}}
 
 
@@ -205,6 +205,11 @@ def test_change_inside_duplicate_step_names():
     changes = diff_recipe(_current(got), _new(sent))
     assert changes["steps"] == [{"step": "Soße", "status": "changed", "ingredients": ["Pfeffer: 1 g → 2 g"]}]
     assert changes["unchanged_steps"] == 1
+
+
+def test_another_spelling_is_another_keyword():
+    changes = diff_recipe(_current([SOSSE_GOT]), _new([SOSSE_SENT], keywords=["pasta"]))
+    assert changes["recipe"] == {"keywords": {"added": ["pasta"], "removed": ["Pasta"]}}
 
 
 def test_keyword_removed():

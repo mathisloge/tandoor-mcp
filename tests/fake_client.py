@@ -83,9 +83,6 @@ class FakeClient:
     async def aliases(self, kind: str) -> dict[str, int]:
         return dict(self.food_aliases if kind == "FOOD_ALIAS" else self.unit_aliases)
 
-    async def keyword_name(self, name: str) -> str | None:
-        return next((k.name for k in self._objects["keyword"] if normalize(k.name) == normalize(name)), None)
-
     async def keyword_usage(self) -> list[dict]:
         used = [k["id"] for r in self.recipes.values() for k in r.get("keywords", [])]
         usage = [{"name": k.name, "recipes": used.count(k.id)} for k in self._objects["keyword"]]
@@ -95,7 +92,8 @@ class FakeClient:
         return list(self._objects["keyword"])
 
     async def keyword_id(self, name: str) -> int | None:
-        return next((k.id for k in self._objects["keyword"] if normalize(k.name) == normalize(name)), None)
+        hits = [k for k in self._objects["keyword"] if normalize(k.name) == normalize(name)]
+        return min(hits, key=lambda k: k.name != name).id if hits else None
 
     async def base_recipes(self, query: str | None = None) -> list[dict]:
         keyword = await self.keyword_id(BASE_KEYWORD)

@@ -1,7 +1,8 @@
 """What an update would change: the recipe as Tandoor has it against the one about to be saved.
 
-Both sides are first reduced to one comparable form, so spelling and white space that make no difference do not
-count as changes. The result is compact on purpose: Claude relays it to the user before asking for consent.
+Both sides are first reduced to one comparable form, so white space and the like do not count as changes.
+Names of foods, units and keywords do: they are compared exactly, because near-duplicates are different objects. The
+result is compact on purpose: Claude relays it to the user before asking for consent.
 """
 
 import difflib
@@ -72,8 +73,8 @@ def _ingredients(ingredients: tuple[Ingredient, ...]) -> tuple[_Ingredient, ...]
         if ing.is_header:
             items.append((("header", normalize(note)), note, None, "", ""))
         else:
-            food = ing.food or ""
-            items.append((("food", normalize(food)), food, ing.amount, ing.unit or "", note))
+            food, unit = (o.name if o else "" for o in (ing.food, ing.unit))
+            items.append((("food", normalize(food)), food, ing.amount, unit, note))
     keys = _numbered([i[0] for i in items])
     return tuple(_Ingredient(k, *rest) for k, (_, *rest) in zip(keys, items))
 
@@ -107,6 +108,8 @@ def _ingredient_lines(old: tuple[_Ingredient, ...], new: tuple[_Ingredient, ...]
         elif ing.key[0] == "header":
             if prev.food != ing.food:  # same text after normalizing, different spelling
                 lines.append(f"Überschrift „{prev.food}“ → „{ing.food}“")
+        elif prev.food != ing.food:  # near-duplicates are different foods
+            lines.append(f"{prev.line()} → {ing.line()}")
         elif (prev.amount, prev.unit, prev.note) != (ing.amount, ing.unit, ing.note):
             lines.append(f"{ing.food}: {prev.quantity() or 'ohne Menge'} → {ing.quantity() or 'ohne Menge'}")
     lines += [f"− {ing.line()}" for ing in old if ing.key not in after]
@@ -139,10 +142,9 @@ def _step_entry(old: _Step, new: _Step) -> dict | None:
 
 
 def _keyword_changes(old: Recipe, new: Recipe) -> dict | None:
-    before = {normalize(k): k for k in old.keywords}
-    after = {normalize(k): k for k in new.keywords}
-    added = [name for key, name in after.items() if key not in before]
-    removed = [name for key, name in before.items() if key not in after]
+    before, after = [k.name for k in old.keywords], [k.name for k in new.keywords]
+    added = [name for name in after if name not in before]
+    removed = [name for name in before if name not in after]
     return {"added": added, "removed": removed} if added or removed else None
 
 

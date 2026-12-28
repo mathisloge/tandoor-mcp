@@ -12,7 +12,7 @@ from typing import Callable, Literal
 
 from tandoor_mcp.diff import diff_recipe, is_empty
 from tandoor_mcp.draft import BASE_KEYWORD, BaseRecipeStepIn, Draft
-from tandoor_mcp.matching import MatchResult, Named, match_food, match_unit
+from tandoor_mcp.matching import DraftMatches, Named, PlanItem, Stored, match_keywords
 from tandoor_mcp.normalize import normalize
 from tandoor_mcp.recipe import (NotCopyable, NotEditable, Recipe, Step, copy_step, draft_recipe, keyword_names,
                                  parse_recipe)
@@ -25,28 +25,10 @@ PlanKind = Literal["create", "update", "restore"]
 
 
 @dataclass
-class PlanItem:
-    key: str  # "food:<normalized>", "unit:<normalized>", "recipe_name", "base:<step index>", "recipe"
-    kind: Literal["food", "unit", "recipe_name", "base_recipe", "recipe"]
-    input: str
-    status: Literal["sure", "unsure", "new", "error"]
-    match: Named | None = None
-    candidates: list[Named] = field(default_factory=list)
-    message: str = ""
-
-    def to_dict(self) -> dict:
-        def ref(n: Named) -> dict:
-            return {"id": n.id, "name": n.name}
-
-        return {"key": self.key, "kind": self.kind, "input": self.input, "status": self.status,
-                "match": ref(self.match) if self.match else None,
-                "candidates": [ref(c) for c in self.candidates], "message": self.message}
-
-
-@dataclass
 class Plan:
     id: str
     draft: Draft
+    matches: DraftMatches  # the draft's foods and units
     created_at: float
     items: list[PlanItem]
     base_recipes: dict[int, Recipe]  # step index -> base recipe as fetched at plan time
@@ -66,28 +48,6 @@ class Plan:
         if self.changes is not None:
             out["changes"] = self.changes
         return out
-
-
-def item_key(kind: Literal["food", "unit"], name: str) -> str:
-    return f"{kind}:{normalize(name)}"
-
-
-def _item(key: str, kind: str, text: str, result: MatchResult) -> PlanItem:
-    return PlanItem(key, kind, text, result.status, result.match, result.candidates)
-
-
-def _new_keywords(names: list[str], existing: list[Named]) -> list[dict]:
-    """Keywords saving would create, each with existing ones it looks like ("Hauptgericht" next to "hauptgerichte"),
-    so the user can pick the established spelling instead of starting a near-duplicate."""
-    out, seen = [], set()
-    for name in names:
-        if normalize(name) in seen:
-            continue
-        seen.add(normalize(name))
-        result = match_food(name, existing, {})
-        if result.status != "sure":
-            out.append({"name": name, "similar": [c.name for c in result.candidates]})
-    return out
 
 
 async def _resolve_base(step: BaseRecipeStepIn, client: TandoorClient, bases: list[Recipe] | None) -> tuple[Recipe | None, str]:
@@ -113,8 +73,7 @@ async def copying_recipes(base_id: int, client: TandoorClient) -> list[Recipe]:
     return [r for r in recipes if r.id != base_id and r.has_copy_of(base_id)]
 
 
-async def _check_target(plan: Plan, items: dict[str, PlanItem], copies: dict[int, Step],
-                        client: TandoorClient) -> None:
+async def _check_target(plan: Plan, keywords: list[Named], copies: dict[int, Step], client: TandoorClient) -> None:
     """Update/restore only: what the recipe as it is now forbids or puts at risk, and the diff against it."""
     target, draft = plan.target, plan.draft
     problems = []
@@ -133,20 +92,16 @@ async def _check_target(plan: Plan, items: dict[str, PlanItem], copies: dict[int
             plan.warnings.append(f"Schritt „{step.name or '(ohne Namen)'}“ hat einen Dateianhang, der beim "
                                  f"Speichern verloren geht.")
 
-    def stored_name(kind: Literal["food", "unit"], name: str) -> str:
-        item = items[item_key(kind, name)]
-        return item.match.name if item.status == "sure" else item.input
-
     # With a base reference in error there is nothing sensible to diff.
     if all(i in copies for i, s in enumerate(draft.steps) if isinstance(s, BaseRecipeStepIn)):
         try:
-            plan.changes = diff_recipe(target, draft_recipe(draft, draft.name, keyword_names(draft), copies, stored_name))
+            plan.changes = diff_recipe(target, draft_recipe(draft, draft.name, keywords, copies, plan.matches.planned))
             if is_empty(plan.changes):
                 plan.warnings.append(NO_CHANGES)
         except NotEditable as e:
             problems.append(str(e))
     if problems:
-        items["recipe"] = PlanItem("recipe", "recipe", target.name, "error", message="; ".join(problems))
+        plan.items.append(PlanItem("recipe", "recipe", target.name, "error", message="; ".join(problems)))
 
 
 async def build_plan(draft: Draft, client: TandoorClient, recipe_id: int | None = None,
@@ -158,55 +113,46 @@ async def build_plan(draft: Draft, client: TandoorClient, recipe_id: int | None 
             target = parse_recipe(await client.recipe(recipe_id))
         except TandoorNotFound:
             raise TandoorNotFound(f"Rezept {recipe_id} nicht gefunden") from None
-    foods, units, food_aliases, unit_aliases, name_taken, keywords = await asyncio.gather(
+    foods, units, food_aliases, unit_aliases, name_taken, stored_keywords = await asyncio.gather(
         client.foods(), client.units(), client.aliases("FOOD_ALIAS"), client.aliases("UNIT_ALIAS"),
         client.recipe_name_exists(draft.name, exclude_id=recipe_id), client.keywords(),
     )
-    items: dict[str, PlanItem] = {}
+    matches = DraftMatches(draft, Stored(foods, units, food_aliases, unit_aliases))
+    keywords = match_keywords(keyword_names(draft, target), stored_keywords)
+    items: list[PlanItem] = []
     base_recipes: dict[int, Recipe] = {}
     copies: dict[int, Step] = {}
 
     if name_taken:
-        items["recipe_name"] = PlanItem("recipe_name", "recipe_name", draft.name, "unsure",
-                                        message=f"Ein Rezept „{draft.name}“ gibt es schon: anders benennen oder abbrechen")
+        items.append(PlanItem("recipe_name", "recipe_name", draft.name, "unsure",
+                              message=f"Ein Rezept „{draft.name}“ gibt es schon: anders benennen oder abbrechen"))
 
     bases = None
     if any(isinstance(s, BaseRecipeStepIn) and s.base_recipe.name for s in draft.steps):
         bases = [parse_recipe(r) for r in await client.base_recipes()]
 
     for index, step in enumerate(draft.steps):
-        if isinstance(step, BaseRecipeStepIn):
-            key = f"base:{index}"
-            text = str(step.base_recipe.id if step.base_recipe.id is not None else step.base_recipe.name)
-            base, error = await _resolve_base(step, client, bases)
-            if base is not None:
-                try:
-                    copies[index] = copy_step(step, base)
-                except NotCopyable as e:
-                    error = str(e)
-            if error:
-                items[key] = PlanItem(key, "base_recipe", text, "error", message=error)
-            else:
-                items[key] = PlanItem(key, "base_recipe", text, "sure", Named(base.id, base.name))
-                base_recipes[index] = base
+        if not isinstance(step, BaseRecipeStepIn):
             continue
-        for ing in step.ingredients:
-            if ing.is_header:
-                continue
-            food_key = item_key("food", ing.food)
-            if food_key not in items:
-                items[food_key] = _item(food_key, "food", ing.food, match_food(ing.food, foods, food_aliases))
-            if ing.unit:
-                unit_key = item_key("unit", ing.unit)
-                if unit_key not in items:
-                    items[unit_key] = _item(unit_key, "unit", ing.unit, match_unit(ing.unit, units, unit_aliases))
+        key = f"base:{index}"
+        text = str(step.base_recipe.id if step.base_recipe.id is not None else step.base_recipe.name)
+        base, error = await _resolve_base(step, client, bases)
+        if base is not None:
+            try:
+                copies[index] = copy_step(step, base)
+            except NotCopyable as e:
+                error = str(e)
+        if error:
+            items.append(PlanItem(key, "base_recipe", text, "error", message=error))
+        else:
+            items.append(PlanItem(key, "base_recipe", text, "sure", Named(base.id, base.name)))
+            base_recipes[index] = base
 
-    plan = Plan(secrets.token_urlsafe(8), draft, time.time(), [], base_recipes,
+    plan = Plan(secrets.token_urlsafe(8), draft, matches, time.time(), items + matches.items, base_recipes,
                 kind=kind or ("create" if recipe_id is None else "update"), recipe_id=recipe_id, target=target,
-                new_keywords=_new_keywords(draft.keywords, keywords))
+                warnings=list(keywords.warnings), new_keywords=keywords.new)
     if target is not None:
-        await _check_target(plan, items, copies, client)
-    plan.items = list(items.values())
+        await _check_target(plan, keywords.keywords, copies, client)
     return plan
 
 

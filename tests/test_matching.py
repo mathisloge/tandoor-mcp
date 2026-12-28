@@ -1,9 +1,8 @@
 import json
 from pathlib import Path
 
-import pytest
-
-from tandoor_mcp.matching import Named, match_food, match_unit
+from tandoor_mcp.draft import Draft
+from tandoor_mcp.matching import DraftMatches, Named, PlanItem, Stored, match_keywords
 from tandoor_mcp.normalize import normalize
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -19,6 +18,16 @@ UNITS = _load("units.json")
 
 def _id(items: list[Named], name: str) -> int:
     return next(i.id for i in items if i.name == name)
+
+
+def match_food(name: str, foods: list[Named], aliases: dict[str, int]) -> PlanItem:
+    draft = Draft(name="x", steps=[{"ingredients": [{"food": name}]}])
+    return DraftMatches(draft, Stored(foods, [], aliases)).items[0]
+
+
+def match_unit(name: str, units: list[Named], aliases: dict[str, int]) -> PlanItem:
+    draft = Draft(name="x", steps=[{"ingredients": [{"food": "Mehl", "unit": name}]}])
+    return DraftMatches(draft, Stored([], units, unit_aliases=aliases)).items[1]
 
 
 def test_exact_name_is_sure():
@@ -103,3 +112,38 @@ def test_new_unit_is_unsure():
 def test_word_inside_longer_input_is_unsure():
     r = match_food("Drachenfrucht-Essig", FOODS, {})
     assert r.status == "unsure" and any(normalize(c.name) == "essig" for c in r.candidates)
+
+
+def test_exact_name_wins_over_a_plural():
+    foods = [Named(1, "Tomate", "Tomaten"), Named(2, "Tomaten")]
+    assert match_food("Tomaten", foods, {}).match.id == 2
+    assert match_food("Tomate", foods, {}).match.id == 1
+
+
+def test_one_exact_plural_wins_over_near_duplicates_of_it():
+    foods = [Named(1, "Möhre", "Möhren"), Named(2, "Karotte", "möhren")]
+    assert match_food("Möhren", foods, {}).match.id == 1
+    assert match_food("MÖHREN", foods, {}).status == "unsure"
+
+
+def test_exact_name_wins_over_an_alias():
+    foods = [Named(1, "Hack"), Named(2, "Hackfleisch")]
+    assert match_food("Hack", foods, {"hack": 2}).match.id == 1
+    assert match_food("hack", foods, {"hack": 2}).status == "unsure"
+
+
+def test_unit_synonym_takes_the_exact_name_of_near_duplicates():
+    assert match_unit("Stück", [Named(1, "Stk."), Named(2, "Stk")], {}).match.id == 2
+
+
+def test_symbols_match_nothing_but_themselves():
+    units = [Named(1, "%", "%"), Named(2, "g", "°")]
+    assert match_unit("%", units, {"": 2}).match.id == 1
+    r = match_unit("€", units, {"": 2})
+    assert r.status == "unsure" and r.candidates == []
+
+
+def test_new_keyword_comes_with_similar_ones():
+    r = match_keywords(["hauptgericht"], [Named(1, "Hauptgerichte"), Named(2, "Indisch")])
+    assert r.keywords == [Named(None, "hauptgericht")] and r.warnings == []
+    assert r.new == [{"name": "hauptgericht", "similar": ["Hauptgerichte"]}]

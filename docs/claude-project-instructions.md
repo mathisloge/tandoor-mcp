@@ -38,7 +38,7 @@ Meine Rezepte sind in **Grundrezepte** und **Kombinationen** gegliedert:
    - Ein Rezeptname, den es schon gibt, steht unter `unsure` als `recipe_name`: anderen Namen vorschlagen
      oder abbrechen. Ein bestehendes Rezept änderst du nur über den Ablauf unter „Rezept ändern“.
 5. `save_recipe` mit der `plan_id` und den Entscheidungen. Danach gibst du mir den Link und nennst mir alle
-   `warnings` (z. B. doppelte Lebensmittel in Tandoor, die ich zusammenführen sollte).
+   `warnings` (z. B. ein Schlagwort, das es in Tandoor in mehreren Schreibweisen gibt).
 
 ## Rezept ändern
 

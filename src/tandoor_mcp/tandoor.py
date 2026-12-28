@@ -85,20 +85,11 @@ class TandoorClient:
                 aliases[normalize(a["param_1"])] = target
         return aliases
 
-    async def _keyword(self, name: str) -> dict | None:
-        for k in await self._all("/api/keyword/", {"query": name}):
-            if normalize(k["name"]) == normalize(name):
-                return k
-        return None
-
     async def keyword_id(self, name: str) -> int | None:
-        k = await self._keyword(name)
-        return None if k is None else k["id"]
-
-    async def keyword_name(self, name: str) -> str | None:
-        """The stored spelling of a keyword. Tandoor's keyword get-or-create is case-sensitive."""
-        k = await self._keyword(name)
-        return None if k is None else k["name"]
+        """By its exact name, or else the first near-duplicate: the same choice match_keywords makes when saving."""
+        hits = [k for k in await self._all("/api/keyword/", {"query": name}) if normalize(k["name"]) == normalize(name)]
+        hits.sort(key=lambda k: k["name"] != name)
+        return hits[0]["id"] if hits else None
 
     async def keywords(self) -> list[Named]:
         """All keywords, nested ones included (the list endpoint is flat unless asked for a tree)."""

@@ -4,8 +4,8 @@ from fake_client import FakeClient
 from recipe_fixtures import BOLOGNESE
 from tandoor_mcp.draft import Draft
 from tandoor_mcp.planner import build_plan
-from tandoor_mcp.matching import Named
-from tandoor_mcp.saver import Abort, Create, Rename, SaveError, Use, save_plan
+from tandoor_mcp.matching import Abort, Create, Named, Rename, Use
+from tandoor_mcp.saver import SaveError, save_plan
 from tandoor_mcp.tandoor import TandoorError
 
 URL = "https://cook.example.com"
@@ -28,6 +28,7 @@ async def _plan(client, steps, **kw):
 
 def _payload(client) -> dict:
     assert client.implicitly_created == [], "Tandoor would have created these on its own"
+    assert client.renamed == [], "Tandoor would have renamed these for every recipe"
     return client.payloads[-1]
 
 
@@ -63,7 +64,7 @@ async def test_use_decision_references_candidate(client):
     zwiebel = client.food("Zwiebel")
     await save_plan(plan, {"food:frische zwiebel": Use(use=zwiebel.id)}, client, URL)
     ing = _payload(client)["steps"][0]["ingredients"][0]
-    assert ing["food"] == {"name": "Zwiebel"}
+    assert ing["food"] == {"id": zwiebel.id, "name": "Zwiebel"}
     assert client.created == [("recipe", "Testlasagne")]
 
 
@@ -98,7 +99,7 @@ async def test_save_uses_stored_names(client):
     plan = await _plan(client, [{"ingredients": [{"food": "Zwiebeln", "amount": 2, "unit": "Esslöffel"}]}])
     await save_plan(plan, {}, client, URL)
     ing = _payload(client)["steps"][0]["ingredients"][0]
-    assert ing["food"] == {"name": "Zwiebel"} and ing["unit"] == {"name": "EL"} and ing["amount"] == "2"
+    assert ing["food"] == {"id": client.food("Zwiebel").id, "name": "Zwiebel"} and ing["unit"]["name"] == "EL" and ing["amount"] == "2"
 
 
 async def test_rename_recipe(client):
@@ -177,7 +178,7 @@ async def test_recipe_payload(client):
 async def test_base_recipe_keyword_added(client):
     plan = await _plan(client, [{"name": "x"}], name="Béchamel", is_base_recipe=True, keywords=["Soße"])
     await save_plan(plan, {}, client, URL)
-    assert _payload(client)["keywords"] == [{"name": "Soße"}, {"name": "Grundrezept"}]
+    assert [k["name"] for k in _payload(client)["keywords"]] == ["Soße", "Grundrezept"]
 
 
 async def test_partial_failure_reports_created_foods(client):
@@ -188,13 +189,12 @@ async def test_partial_failure_reports_created_foods(client):
     assert "Yuzukosho" in str(e.value) and "angelegt" in str(e.value)
 
 
-async def test_ambiguous_food_name_warns():
-    client = FakeClient(foods=[Named(25, "Tomaten"), Named(368, "Tomate", "Tomaten")])
+async def test_exact_food_name_that_is_also_a_plural_is_used_without_asking():
+    client = FakeClient(foods=[Named(368, "Tomate", "Tomaten"), Named(25, "Tomaten")])
     plan = await _plan(client, [{"ingredients": [{"food": "Tomaten", "amount": 400, "unit": "g"}]}])
-    assert plan.summary()["unsure"][0]["key"] == "food:tomaten"
-    result = await save_plan(plan, {"food:tomaten": Use(use=25), "unit:g": Create(create=True)}, client, URL)
-    [warning] = result.warnings
-    assert "id 25" in warning and "id 368" in warning and "zusammenführen" in warning
+    assert plan.summary()["unsure"] == []
+    result = await save_plan(plan, {}, client, URL)
+    assert _payload(client)["steps"][0]["ingredients"][0]["food"] == {"id": 25, "name": "Tomaten"} and result.warnings == []
 
 
 async def test_unambiguous_save_has_no_warnings(client):
@@ -206,7 +206,8 @@ async def test_keywords_use_stored_spelling(client):
     client.add_recipe({"id": 13, "name": "Alt", "steps": [], "keywords": [{"name": "Hauptspeise"}]}, base=False)
     plan = await _plan(client, [{"name": "x"}], keywords=["hauptspeise", "Neu"])
     await save_plan(plan, {}, client, URL)
-    assert _payload(client)["keywords"] == [{"name": "Hauptspeise"}, {"name": "Neu"}]
+    assert _payload(client)["keywords"] == [{"id": client.add("keyword", "Hauptspeise").id, "name": "Hauptspeise"},
+                                            {"name": "Neu"}]
 
 
 async def test_failed_create_reports_possibly_partial_recipe(client):

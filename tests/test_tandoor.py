@@ -70,6 +70,13 @@ async def test_base_recipes_filter_by_keyword_and_load_full_recipes():
     assert await _client(handler).base_recipes() == [{"id": 12, "name": "Bolognese", "steps": []}]
 
 
+async def test_keyword_id_prefers_the_exact_name():
+    client = _client(lambda r: httpx.Response(200, json={"next": None, "results": [
+        {"id": 3, "name": "grundrezept"}, {"id": 4, "name": "Grundrezept"}]}))
+    assert await client.keyword_id("Grundrezept") == 4
+    assert await client.keyword_id("GRUNDREZEPT") == 3
+
+
 async def test_no_base_keyword_means_no_base_recipes():
     client = _client(lambda r: httpx.Response(200, json={"next": None, "results": []}))
     assert await client.base_recipes() == []

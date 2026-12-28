@@ -1,6 +1,7 @@
 """Recipes as Tandoor returns them, shared by the tests."""
 
 from tandoor_mcp.draft import BASE_KEYWORD, Draft
+from tandoor_mcp.matching import Named
 from tandoor_mcp.recipe import Recipe, copy_step, draft_recipe, keyword_names, parse_recipe
 
 BOLOGNESE = {
@@ -25,7 +26,8 @@ def header_json(text, order=0) -> dict:
 def drafted(draft: Draft, base: dict = BASE) -> Recipe:
     """The recipe a draft describes if every name in it is a stored one and `base` is the only base recipe."""
     copies = {i: copy_step(s, parse_recipe(base)) for i, s in enumerate(draft.steps) if hasattr(s, "base_recipe")}
-    return draft_recipe(draft, draft.name, keyword_names(draft), copies, lambda kind, name: name)
+    return draft_recipe(draft, draft.name, [Named(None, k) for k in keyword_names(draft)], copies,
+                        lambda kind, name: Named(None, name))
 
 
 def copy_json(factor="2", name=None, base=BASE, order=0) -> dict:
